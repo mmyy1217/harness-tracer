@@ -1,5 +1,6 @@
 function renderDag() {
   if (state.view !== 'dag') return;
+  renderKnowledgeColumn();
   if (ohData()) {
     renderUnifiedHarnessDag();
     return;
@@ -173,9 +174,6 @@ function renderDag() {
     if (pos[id]) pos[id].h = measured;
   });
 
-  let maxX = 800, maxY = 500;
-  let minX = Infinity, minY = Infinity, boundMaxX = -Infinity, boundMaxY = -Infinity;
-
   let cursorY = 0;
   for (const lk of layerKeys) {
     let rowMaxH = NODE_H;
@@ -188,19 +186,11 @@ function renderDag() {
         cardsById[att.id].style.left = p.x + 'px';
         cardsById[att.id].style.top = p.y + 'px';
       }
-      minX = Math.min(minX, p.x);
-      minY = Math.min(minY, p.y);
-      boundMaxX = Math.max(boundMaxX, p.x + NODE_W);
-      boundMaxY = Math.max(boundMaxY, p.y + p.h);
-      maxX = Math.max(maxX, p.x + NODE_W + 140);
-      maxY = Math.max(maxY, p.y + p.h + 140);
     }
     cursorY += rowMaxH + TREE_V_GAP;
   }
 
   // Pass 3: PCB-style orthogonal circuit routing (clean vertical spine + side-channel bypasses).
-  edgesSvg.setAttribute('width', maxX);
-  edgesSvg.setAttribute('height', maxY);
   const defs = `
     <defs>
       <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#3b82f6"/></marker>
@@ -258,15 +248,7 @@ function renderDag() {
     pairCounts[pk] = (pairCounts[pk] || 0) + 1;
   }
 
-  let leftLane = 0;
-  let rightLane = 0;
   let innerChannelSlot = 0;
-  const gMinX = isFinite(minX) ? minX : 0;
-  const gMaxX = isFinite(boundMaxX) ? boundMaxX : maxX;
-  let routeMinY = minY;
-  let routeMinX = gMinX;
-  let routeMaxX = gMaxX;
-
   let svgHtml = defs;
   edges.forEach((e) => {
     const p1 = pos[e.source], p2 = pos[e.target];
@@ -286,7 +268,7 @@ function renderDag() {
       d = roundedOrthogonalPath([[x1, p1.y], [x1, corridor], [x2, corridor], [x2, p2.y]], 8);
       lx = (x1 + x2) / 2;
       ly = corridor;
-      routeMinY = Math.min(routeMinY, corridor - 12);
+
     } else if (isSpine) {
       // Primary top-to-bottom orthogonal tree bus (one clean line down the middle).
       const x1 = p1.x + NODE_W / 2 + spread;
@@ -330,22 +312,18 @@ function renderDag() {
         ], 10);
         lx = cx;
         ly = (y1 + y2) / 2;
-      } else if (e.kind === 'code') {
-        const gx = gMinX - 42 - (leftLane++) * 26;
-        routeMinX = Math.min(routeMinX, gx - 30);
-        d = roundedOrthogonalPath([
-          [p1.x, y1], [gx, y1], [gx, y2], [p2.x, y2],
-        ], 10);
-        lx = gx;
-        ly = (y1 + y2) / 2;
       } else {
-        const gx = gMaxX + 42 + (rightLane++) * 26;
-        routeMaxX = Math.max(routeMaxX, gx + 40);
-        d = roundedOrthogonalPath([
-          [p1.x + NODE_W, y1], [gx, y1], [gx, y2], [p2.x + NODE_W, y2],
-        ], 10);
-        lx = gx;
-        ly = (y1 + y2) / 2;
+        // Leave each card through its nearest column gap and cross above the destination row.
+        const right = p1.x <= p2.x;
+        const x1 = p1.x + (right ? NODE_W : 0);
+        const x2 = p2.x + (right && p1.x !== p2.x ? 0 : NODE_W);
+        const lane = 18 + (innerChannelSlot++ % 3) * 8;
+        const cx1 = x1 + (right ? lane : -lane);
+        const cx2 = x2 + (x2 === p2.x ? -lane : lane);
+        const row = p2.y - lane;
+        d = roundedOrthogonalPath([[x1, y1], [cx1, y1], [cx1, row], [cx2, row], [cx2, y2], [x2, y2]], 8);
+        lx = cx1;
+        ly = row;
       }
     }
 
@@ -368,14 +346,6 @@ function renderDag() {
   });
   edgesSvg.innerHTML = svgHtml;
 
-  state.nodePos = pos;
-  state.bounds = {
-    minX: routeMinX,
-    minY: isFinite(routeMinY) ? routeMinY : 0,
-    maxX: routeMaxX,
-    maxY: isFinite(boundMaxY) ? boundMaxY : maxY,
-  };
-
+  sizeDagCanvas([edgesSvg], pos, {});
   applyTransform();
 }
-

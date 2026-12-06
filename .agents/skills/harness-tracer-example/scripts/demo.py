@@ -129,10 +129,10 @@ def run_demo(workspace):
     def history(run):
         return (project / "runs" / run / "history.jsonl").as_posix()
 
-    def candidate(identity, node, parent, title, source, run, assignments=None):
+    def candidate(identity, node, parent, title, source, run, assignments=None, *, retained=()):
         path = write(f"candidates/{identity}/matmul.py", source)
         if assignments is None:
-            assignments = {name: {"strategies": [title], "origins": [identity]} for name in SHAPES}
+            assignments = {name: {"strategies": [title], "origins": [*retained, identity]} for name in SHAPES}
         fields = store.case_strategy_fields(assignments)
         manifest = markdown(f"candidates/{identity}/CANDIDATE.md", title, title,
                             contract="operator-harness/candidate@2", candidate_id=identity,
@@ -152,14 +152,16 @@ def run_demo(workspace):
                         search_node_id=node, node=stage, status=status,
                         analysis_data=history(run), **fields)
 
-    def strategy(node, parent, mechanism, title, reason, evidence, *, expected, falsifier):
+    def strategy(node, parent, mechanism, title, reason, evidence, *, expected, falsifier, references=()):
         plan = write(f"plans/{node}.json", json.dumps({
             "schema": "operator-harness/search-plan@1", "project_id": PROJECT, "mechanism_id": mechanism,
             "expected": expected, "falsifier": falsifier, "keep": "保留通过独立参考校验的实测结果",
             "discard": "精度失败时停止全量测速", "simplification": "固定输入范围和计时边界，每轮只改当前机制",
             "prior_nodes": [], "new_evidence": [store.reference(history(run)) for run in evidence],
         }, ensure_ascii=False, indent=2) + "\n")
-        apply("add-node", id=node, parent=parent, hypothesis=title, scope="CPU 无符号四位整数矩阵乘法", plan=plan)
+        apply("add-node", id=node, parent=parent, hypothesis=title, scope="CPU 无符号四位整数矩阵乘法", plan=plan,
+              origin="derived" if parent else "independent",
+              references=[*references, *(dict(kind="experiment", source=history(r), contribution=reason) for r in evidence)])
         apply("select", id=node, reason=reason)
 
     def note(identity, nodes, runs, statement, limitations):
@@ -191,7 +193,7 @@ def run_demo(workspace):
 
     def evaluate(run, node, cid, path, title, profile=False):
         start(run, node, "analysis", cid, title)
-        measured = run_suite(**options, run=run, candidate_files=[path],
+        measured = run_suite(**options, run=run, candidate_id=cid, candidate_files=[path],
                              candidate=load_source(Path(path), "matmul"), profile=profile, defer_promotion=True)
         rows = measurements(measured)
         summary = title + "。逐项校验通过。\n\n" + measurement_summary(rows)
@@ -217,14 +219,14 @@ def run_demo(workspace):
     strategy("N3", "N2", "aligned-unroll", "按四项展开归约，尝试只处理完整块", "先看对齐尺寸，再用完整用例检验边界",
              ["transpose"], expected="展开四项后减少循环次数",
              falsifier="当 K 对 4 取余时，对照参考输出出现差异")
-    invalid_path = candidate("C3", "N3", "C2", "四项展开，遗漏归约尾块", kernels.UNROLLED_ALIGNED, tail_run)
+    invalid_path = candidate("C3", "N3", "C2", "四项展开，遗漏归约尾块", kernels.UNROLLED_ALIGNED, tail_run, retained=("C2",))
     start(tail_run, "N3", "analysis", "C3", "先测 K=64，再验证完整尺寸集")
     invalid = load_source(Path(invalid_path), "matmul")
     aligned_options = dict(options, cases={"aligned-k64": options["cases"]["aligned-k64"]})
-    aligned = run_suite(**aligned_options, run=tail_run, candidate_files=[invalid_path],
+    aligned = run_suite(**aligned_options, run=tail_run, candidate_id="C3", candidate_files=[invalid_path],
                         candidate=invalid, defer_promotion=True)
     try:
-        run_suite(**options, run=tail_run, candidate_files=[invalid_path], candidate=invalid, defer_promotion=True)
+        run_suite(**options, run=tail_run, candidate_id="C3", candidate_files=[invalid_path], candidate=invalid, defer_promotion=True)
     except ValueError as exc:
         if str(exc) != "accuracy failed for tail-k67":
             raise
@@ -249,26 +251,30 @@ def run_demo(workspace):
     strategy("N4", "N3", "unroll-tail", "补齐尾块，保留四项展开", "根据 K=67 的失败修补余项",
              [tail_run], expected="K=67 与 K=511 都通过整数精度检查",
              falsifier="任何一组尾块仍与独立参考不一致")
-    tail_path = candidate("C4", "N4", "C3", "四项展开并处理余项", kernels.UNROLLED_WITH_TAIL, "unroll-tail")
+    tail_path = candidate("C4", "N4", "C3", "四项展开并处理余项", kernels.UNROLLED_WITH_TAIL, "unroll-tail", retained=("C2", "C3"))
     evaluate("unroll-tail", "N4", "C4", tail_path, "全量复测尾块修复")
     note("tail-coverage", ["N3", "N4"], [tail_run, "unroll-tail"], failure,
          "对齐尺寸的成功只覆盖完整块。修复后的本例通过两组有尾项的尺寸。")
 
-    strategy("N5", "N2", "uint4-bitplanes", "把四位整数点积分解为位平面交集", "保留列布局，改用 bit_count 归约",
-             ["transpose", "unroll-tail"], expected="长 K 受益于按字并行统计交集",
+    bitplane_note = write("knowledge/bitplane-dot.md", "# 四位整数点积\n\n"
+                          "按每一对位平面取交，统计交集位数，再按两个位号之和加权。\n")
+    strategy("N5", None, "uint4-bitplanes", "把四位整数点积分解为位平面交集", "保留列布局，改用 bit_count 归约",
+             ["transpose", "unroll-tail"], references=[dict(kind="knowledge", source=bitplane_note,
+                 contribution="用位平面交集的计数与位权重构整数点积")], expected="长 K 受益于按字并行统计交集",
              falsifier="长 K 的配对测量仍慢于转置点积，或位权不满足整数参考")
-    bitplanes_path = candidate("C5", "N5", "C2", "位平面交集与通用位权求和", kernels.BITPLANES, "bitplanes")
+    bitplanes_path = candidate("C5", "N5", "C2", "位平面交集与通用位权求和", kernels.BITPLANES, "bitplanes", retained=("C2",))
     evaluate("bitplanes", "N5", "C5", bitplanes_path, "验证通用位平面点积")
-    grouped_path = candidate("C6", "N5", "C5", "合并相同位权的交集", kernels.GROUPED_BITPLANES, "bitplanes-grouped")
+    grouped_path = candidate("C6", "N5", "C5", "合并相同位权的交集", kernels.GROUPED_BITPLANES, "bitplanes-grouped", retained=("C2", "C5"))
     evaluate("bitplanes-grouped", "N5", "C6", grouped_path, "测量按位权合并的点积")
 
     strategy("N6", "N5", "depth-dispatch", "按归约深度分派转置与位平面实现", "复用两条路线，复测长短归约",
              ["transpose", "bitplanes-grouped"], expected="短 K 使用转置点积，长 K 使用合并位权的位平面归约",
              falsifier="分派后出现精度失败，或复测无法复现相应尺寸的收益")
     assignments = {
-        name: {"strategies": ["转置点积" if depth <= kernels.SHORT_DEPTH else "位平面归约"],
+        name: {"strategies": ["按 K 分派", "转置点积" if depth <= kernels.SHORT_DEPTH else "位平面归约"],
                "params": {"K": depth, "threshold": kernels.SHORT_DEPTH},
-               "origins": ["C2" if depth <= kernels.SHORT_DEPTH else "C6"]}
+               "dispatcher": "C7", "route": "transposed" if depth <= kernels.SHORT_DEPTH else "grouped",
+               "origins": ["C2"] if depth <= kernels.SHORT_DEPTH else ["C2", "C5", "C6"]}
         for name, (_, depth, _) in SHAPES.items()
     }
     dispatch_path = candidate("C7", "N6", "C6", "短 K 转置，长 K 位平面", kernels.DISPATCHED, "dispatch", assignments)

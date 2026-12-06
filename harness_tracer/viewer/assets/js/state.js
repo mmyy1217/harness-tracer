@@ -250,7 +250,7 @@ function timingStatusLabel(st) {
 function harnessTimelineData() {
   const oh = (typeof ohData === 'function') ? ohData() : (DAG && DAG.operator_harness);
   const tl = oh && oh.execution_timeline;
-  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.session_evidence?.spans?.length)) {
+  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.session_evidence?.spans?.length)) {
     return tl;
   }
   return null;

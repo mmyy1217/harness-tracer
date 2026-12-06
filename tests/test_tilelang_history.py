@@ -83,3 +83,118 @@ def test_sync_refreshes_view_from_native_phase_events_without_appending_trace_ev
     assert 'TileLang 本地 bench 阶段' in Path(second["viewer_path"]).read_text(encoding="utf-8")
     third = sync_harness_project(project)
     assert third["added_events"] == 0 and not third["rendered"]
+
+
+def test_plain_bench_replay_groups_retests_without_strategy_edges(tmp_path):
+    project = tmp_path.resolve() / ".tilelang-harness" / "plain"
+    for rid in ("initial", "repeat"):
+        payload = dict(run=rid, candidate_files={"candidate.py": "a" * 64},
+                       cases={"short": dict(accuracy=True, baseline_ms=[2], candidate_ms=[1],
+                                            ratio=0.5, observed_routes=["scalar"])})
+        _history(project, rid, dict(schema="tilelang-harness/history@1",
+                                    arguments={"operation": "bench"}, response=payload))
+    first = sync_harness_project(project)
+    view = json.loads(Path(first["viewer_path"]).with_name("meta.json").read_bytes())["operator_harness"]
+    candidate, = view["candidates"].values()
+    assert not view["strategy_nodes"]
+    assert len(candidate["bench_results"]) == 2
+    assert candidate["bench_results"][1]["observed_routes"] == {"short": ["scalar"]}
+    assert candidate["bench_results"][0]["cases"]["short"] == [2, 1, 2]
+    assert sync_harness_project(project)["added_events"] == 0
+
+
+def test_reading_two_cards_only_links_the_explicit_citation(tmp_path):
+    from harness_tracer.harness.tilelang_history import knowledge_activity
+
+    project = tmp_path / "study"
+    reads = []
+    for card in ("A", "B"):
+        receipt = dict(id=f"research/{card}", run="research", project="study", card=card,
+                       backend="local", sha256=hashlib.sha256(card.encode()).hexdigest())
+        result = dict(paths=[card], backend="local", content=card, receipt=receipt)
+        reads.append(dict(schema="tilelang-harness/history@1", arguments={"read": card},
+                          response=dict(operation="kb", ok=True, result=result)))
+    _history(project, "research", *reads)
+    ref = dict(kind="knowledge", read_id="research/B", contribution="column layout")
+    evaluation = dict(run="measure", decision=dict(hypothesis="improve locality", references=[ref]))
+    a, b = knowledge_activity(project, {"C1": {"bench_results": [evaluation]}})
+    assert not a["citations"] and b["citations"][0]["candidate"] == "C1"
+    assert ref["card"] == "B"
+
+
+def test_lightweight_projection_and_live_history(tmp_path):
+    from harness_tracer.harness.live import HarnessPreview
+    from harness_tracer.store import TraceStore
+    import pytest
+
+    ws = tmp_path.resolve()
+    project = ws / ".tilelang-harness/demo"
+    index = project / "search/tree.json"
+    index.parent.mkdir(parents=True)
+    def blob(directory, raw, suffix=""):
+        digest = hashlib.sha256(raw).hexdigest()
+        path = project / directory / (digest + suffix)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        return dict(path=path.relative_to(ws).as_posix(), sha256=digest)
+    files = {name: blob("sources", name.encode())["sha256"] for name in ["kernel.py", "helper.py"]}
+    nodes, candidates = {}, {}
+    for i, gen in enumerate(["first", "first", "first", "second"]):
+        cid, nid = f"C{i}", f"N{i}"
+        nodes[nid] = dict(parent="N0" if i == 1 else None, hypothesis=nid)
+        route = blob("candidates/routes", json.dumps(dict(schema="operator-harness/case-strategies@1",
+                    cases={"small": dict(strategies=["reuse"], origins=[cid])})).encode(), ".json")
+        candidates[cid] = dict(role="baseline" if i in (0, 3) else "candidate", title=cid,
+                               search_node_id=nid, parent_candidate="C1" if i == 2 else None,
+                               files=files, case_strategies=route, generation=gen)
+    nodes["N1"]["references"] = [dict(kind="knowledge", read_id="kb/R", contribution="tiling")]
+    index.write_text(json.dumps(dict(schema="tilelang-harness/search@1", project_id="demo",
+        nodes=nodes, candidates=candidates, generations={g: dict(baseline_candidate_id=c, cases=["small"])
+                                                        for g, c in (("first", "C0"), ("second", "C3"))})))
+    receipt = dict(id="kb/R", run="kb", project="demo", backend="local", card="card",
+                   sha256=hashlib.sha256(b"body").hexdigest())
+    _history(project, "kb", dict(schema="tilelang-harness/history@1", arguments=dict(read="card"),
+        response=dict(operation="kb", ok=True, result=dict(receipt=receipt, backend="local", content="body"))))
+    def evaluation(cid, char, **fields):
+        result = dict(run="same", candidate_files=files, generation="first", candidate_id=cid,
+                      evaluation_id=char * 32, ok=True, cases={"small": dict(accuracy=True,
+                      observed_routes=["r"], baseline_ms=[2], candidate_ms=[1], ratio=.5)})
+        result.update(fields)
+        return dict(schema="tilelang-harness/history@1", arguments=dict(operation="bench"), response=result)
+    a = evaluation("C1", "a", profiles=["capture"])
+    b = evaluation("C2", "b", ok=False, error="incorrect", cases={"small": {"accuracy": False}})
+    c = evaluation("C1", "c")
+    failed_freeze = dict(schema="tilelang-harness/history@1", arguments=dict(operation="freeze"),
+                         response=dict(operation="freeze", ok=False, error="baseline failed", cases={"small": {"accuracy": False}}))
+    pre_gate_fail = dict(schema="tilelang-harness/history@1", arguments=dict(operation="bench"),
+                         response=dict(run="same", ok=False, error="select one or more declared cases", cases={}))
+    history = _history(project, "same", _phase("1"), failed_freeze, pre_gate_fail, a, b, c, a)
+    first = sync_harness_project(project)
+    store = TraceStore(base_dir=project/"tracing", workspace_root=ws, trace_id=first["trace_id"])
+    view = store.load_meta()["operator_harness"]
+    assert set(view["candidates"]) == set(candidates)
+    first_result, repeat = view["candidates"]["C1"]["bench_results"]
+    assert first_result["profiles"] == ["capture"] and repeat["observed_routes"]["small"] == ["r"]
+    assert view["candidates"]["C2"]["bench_results"][0]["error"] == "incorrect"
+    assert view["candidates"]["C2"]["parent_candidate"] == "C1"
+    assert view["strategy_nodes"][0]["id"] == "N0"
+    n1 = next(node for node in view["strategy_nodes"] if node["id"] == "N1")
+    assert n1["references"][0]["card"] == "card"
+    timeline = view["execution_timeline"]
+    assert timeline["knowledge_activity"][0]["citations"][0]["node"] == "N1"
+    assert timeline["runs"][0]["phase_spans"][0]["evaluation_id"] == first_result["evaluation_id"]
+    assert sync_harness_project(project)["added_events"] == 0
+    from harness_tracer.harness_sync import find_harness_managed_trace_conflict
+    binding = find_harness_managed_trace_conflict(store.base_dir, store.trace_id)
+    assert binding["project_dir"] == str(project)
+    live = HarnessPreview(store, binding)
+    (store.trace_dir / "live-preview.json").write_text('{"port": 123}')
+    assert live.check(123)["state"] == "current"
+    signature = live.inputs()
+    with history.open("a") as output:
+        output.write("\n")
+    assert live.inputs() != signature
+    for wrong in (dict(generation="second"), dict(candidate_files={"kernel.py": files["kernel.py"]})):
+        _history(project, "same", evaluation("C2", "d", **wrong))
+        with pytest.raises(ValueError, match="ledger identity"):
+            sync_harness_project(project)

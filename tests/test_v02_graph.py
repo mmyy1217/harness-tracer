@@ -255,7 +255,7 @@ def test_measured_phase_totals_separated_from_untimed_unattributed_wall_spans(tm
     assert "A1" in summary and "time=unknown" in summary
     assert "A2" in summary and "time=25.0s" in summary
     mmd = export_mermaid(dag)
-    assert "A1: Untimed baseline<br/>[passed] compiles=0 time=unknown" in mmd
+    assert "A1: Untimed baseline<br/>[passed] compiles=uncollected time=unknown" in mmd
     assert "A2: Timed follow-up<br/>[passed] compiles=1 time=25.0s" in mmd
 
     # Rendered HTML cleanly isolates measured phases from untimed wall-clock estimates
@@ -447,7 +447,7 @@ def test_evidence_quality_ranking_accuracy_quality_blocked_prereqs_and_validatio
 
     assert by_id["A4"]["status"] == "timeout"
     assert by_id["A4"]["verification_summary"]["perf_state"] == "blocked"
-    assert by_id["A4"]["stats"]["compile_telemetry_status"] == "none"
+    assert by_id["A4"]["stats"]["compile_telemetry_status"] == "uncollected"
 
     assert by_id["A5"]["status"] == "failed"
     assert by_id["A5"]["verification_summary"]["perf_state"] == "skipped_after_failure"

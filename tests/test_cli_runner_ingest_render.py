@@ -432,7 +432,7 @@ def test_ingest_spans_batch_clock_calibration_reference_isolation_and_ui_folding
 
     dag_r3 = build_dag(reg_store)
     by_r3 = {a["id"]: a for a in dag_r3["attempts"]}
-    assert by_r3["A5"]["status"] == "passed"
+    assert by_r3["A5"]["status"] == "running"  # Accuracy recovered, performance still pending.
     assert by_r3["A5"]["accuracy_status"] == "passed"
     assert by_r3["A6"]["accuracy_status"] == "unverified"
     assert by_r3["A6"]["accuracy_summary"]["title"] == "Acc unknown A"

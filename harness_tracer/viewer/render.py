@@ -23,6 +23,7 @@ from typing import Any, Dict, Optional, Tuple
 JS_ASSETS: Tuple[str, ...] = (
     "state.js",
     "layout.js",
+    "knowledge_column.js",
     "dag_attempt.js",
     "dag_unified.js",
     "case_strategies.js",

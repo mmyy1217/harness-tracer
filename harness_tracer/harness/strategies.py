@@ -42,6 +42,10 @@ def case_assignments(workspace, project, fields, producer):
                      and isinstance(row.get("origins", []), list)
                      and all(isinstance(origin, str) and origin for origin in row.get("origins", [])),
                      "invalid case assignment")
+            if "dispatcher" in row:
+                _require(isinstance(row["dispatcher"], str) and isinstance(row.get("route"), str),
+                         "invalid route declaration")
+                row["origins"] = list(dict.fromkeys([*row.get("origins", []), row["dispatcher"]]))
     elif fields.get("launch") and fields.get("launch_sha256"):
         launch = {"path": fields["launch"], "sha256": fields["launch_sha256"]}
         try:

@@ -334,7 +334,9 @@ def run_wrapped_command(
         finally:
             stream.close()
 
-    active_run_id = register_active_run(store, actor=actor, cmd_label=eff_title)
+    active_run_id = register_active_run(
+        store, actor=actor, cmd_label=shlex.join(cmd), attempt_id=attempt_id, primitive=eff_prim
+    )
     try:
         proc = subprocess.Popen(
             cmd,

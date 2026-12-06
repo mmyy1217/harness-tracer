@@ -65,7 +65,7 @@ def test_adaptive_node_heights_and_delegated_xss_safe_selection(tmp_path: Path):
     assert "const measured = el.offsetHeight || NODE_H;" in html_text
     assert "cursorY += rowMaxH + TREE_V_GAP;" in html_text
     assert "cardsById[att.id].style.top = p.y + 'px';" in html_text
-    assert "maxY = Math.max(maxY, p.y + p.h + 140);" in html_text
+    assert "Math.max(...rects.map(r => r.y + r.height))" in html_text
 
     # SVG edges anchor to each card's measured center/port, not the hardcoded NODE_H.
     assert "const y1 = p1.y + p1.h / 2 + spread;" in html_text
@@ -232,7 +232,7 @@ def test_timeline_nle_playhead_trackpad_zoom_and_clean_styling():
     assert "Math.max(3, availLinearW / normalTotalSec)" not in html_text
 
     # 3) Compressed gap bands & heads both carry hover detail tooltips and double-click expand.
-    assert "closest('.tl-bar, .tl-break-band, .tl-break-head')" in html_text
+    assert "closest('[data-tl-head]')" in html_text
     assert "data-tl-break-mid=" in html_text
     assert "已折叠无区间记录时段" in html_text
 
@@ -349,7 +349,7 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
         harness = "\n".join([
             f"let DAG = {json.dumps(dag)};",
             "const LIVE_API = null;",
-            "const document = { getElementById: () => ({ value: '' }) };",
+            "const document = { getElementById: () => ({ value: '', style: {} }) };",
             "function ohData() { return DAG.operator_harness || null; }",
             "function harnessTimelineData() { return null; }",
             js_dir.joinpath("state.js").read_text(encoding="utf-8"),
@@ -464,6 +464,7 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
             let capturedStratSvg = '';
             let capturedCandSvg = '';
             const makeFakeSvg = (setter) => ({
+              getBBox: () => ({x: -45, y: -12, width: 810, height: 448}),
               style: {},
               setAttribute() {},
               set innerHTML(v) { setter(v); },
@@ -1037,3 +1038,72 @@ def test_native_operator_harness_drawers_runtime(tmp_path):
     proc = subprocess.run(["node", str(runner)], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "NODE_NATIVE_DRAWERS_OK" in proc.stdout
+
+
+def test_large_dag_viewport_routing_ticks_and_primary_metric(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+
+    chrome = next((p for p in (
+        shutil.which("chromium"), shutil.which("google-chrome"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ) if p and Path(p).is_file()), None)
+    if not chrome:
+        pytest.skip("requires headless Chromium")
+    # Local skip-layer edges in 24 independent branches must stay near their
+    # endpoints, even when the entire graph is much wider than the viewport.
+    links = [(i, i + 1) for i in range(1, 141) if i % 6]
+    skips = [(i, j) for i in range(1, 141) for j in range(i + 2, min(142, i + 6))
+             if (i - 1) // 6 == (j - 1) // 6]
+    links.extend(skips[:338 - len(links)])
+    dag = {
+        "meta": {"primary_metric": "latency_ms"},
+        "selected_attempt_id": "A80", "best_attempt_id": "A3",
+        "attempts": [{"id": f"A{i}", "title": f"Kernel {i}", "status": "passed",
+                      "actor": "main", "metrics": {"latency_ms": 2.5}, "items": [], "blocks": []}
+                     for i in range(1, 142)],
+        "edges": [{"source": f"A{x}", "target": f"A{y}", "type": "code_from", "kind": "code"}
+                  for x, y in links],
+        "active_runs": [{"attempt_id": "A4", "primitive": "eval_perf", "cmd": "bench long"}],
+    }
+    probe = r"""
+<script>
+try {
+  function check(ok, message) { if (!ok) throw Error(message); }
+  const svg = document.querySelector('#edges-layer');
+  const paths = [...svg.querySelectorAll('.edge-line')];
+  check(paths.length === 338, 'missing routed edges');
+  const sv = svg.getBoundingClientRect();
+  for (const path of paths) {
+    const b = path.getBoundingClientRect();
+    check(b.left >= sv.left && b.right <= sv.right && b.top >= sv.top && b.bottom <= sv.bottom, 'edge overflow');
+    check(b.width / state.scale < 500, 'global detour');
+  }
+  const vp = document.querySelector('#dag-viewport').getBoundingClientRect();
+  const selected = document.querySelector('.node-card.selected').getBoundingClientRect();
+  check(state.scale >= .55 && Math.abs(selected.left + selected.width/2 - vp.left - vp.width/2) < 3,
+        'selection outside readable viewport');
+  check(document.querySelector('#drawer-title').textContent.includes('latency_ms=2.5'), 'drawer primary metric');
+  check(drawerMetric([{metrics: {latency_ms: 2.5}}, {metrics: {packed_long_ms: 6}}])[0] === 'latency_ms',
+        'collapsed group metric');
+  check(document.querySelector('#meta-counts').title.includes('A4 · eval_perf · bench long'), 'active job tooltip');
+  const timeline = document.createElement('div');
+  document.body.appendChild(timeline);
+  renderTimelineEngine(timeline, {}, {rows: [], allSpans: [{startMs: 0, endMs: 37000},
+    {startMs: 37000, endMs: 67000}, {startMs: 67000, endMs: 101500}]});
+  const ticks = [...timeline.querySelectorAll('.tl-tick')].map(el => el.textContent);
+  check(ticks.length > 1 && !ticks.includes('37.0s') && !ticks.includes('1m7s') && !ticks.includes('1m42s'),
+        'irregular ticks ' + ticks);
+  document.body.textContent = 'geometry passed';
+} catch (e) { document.body.textContent = e.stack; }
+</script>
+"""
+    page = tmp_path / "viewer.html"
+    page.write_text(render_html(dag).replace("</body>", probe + "</body>"))
+    result = subprocess.run([chrome, "--headless", "--no-sandbox", "--disable-gpu",
+                             "--disable-background-networking", "--disable-extensions",
+                             f"--user-data-dir={tmp_path / 'chrome'}", "--window-size=1440,900",
+                             "--dump-dom", page.as_uri()], capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0, result.stderr
+    assert "<body>geometry passed" in result.stdout, result.stdout.split("<body")[-1][-2000:]

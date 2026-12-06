@@ -23,6 +23,8 @@ function fmtTickLabel(sec, stepSec) {
   if (stepSec < 1) {
     if (s < 60) return `${s.toFixed(stepSec < 0.1 ? 2 : 1)}s`;
   }
+  if (s >= 3600 && s % 3600 === 0) return `${s / 3600}h`;
+  if (s >= 60 && s % 60 === 0) return `${s / 60}m`;
   return fmtDur(s);
 }
 
@@ -449,25 +451,16 @@ function renderTimelineEngine(el, opts, config) {
       lastTickX = sg.x1;
       continue;
     }
-    if (sg.x0 - lastTickX >= 78) {
-      gridTicks.push({ x: sg.x0, label: tickLabel(sg.s) });
-      lastTickX = sg.x0;
-    }
     const firstMultiple = Math.ceil((sg.s - minMs) / tickStepMs) * tickStepMs;
     for (let relMs = firstMultiple; minMs + relMs < sg.e; relMs += tickStepMs) {
       const tms = minMs + relMs;
-      if (tms <= sg.s) continue;
       const tx = sg.x0 + ((tms - sg.s) / (sg.e - sg.s)) * sg.w;
-      if (tx - lastTickX >= 74 && sg.x1 - tx >= 24) {
+      if (tx - lastTickX >= 74) {
         gridTicks.push({ x: tx, label: tickLabel(tms) });
         lastTickX = tx;
       }
     }
   }
-  if (endX - lastTickX >= 58) {
-    gridTicks.push({ x: endX, label: tickLabel(maxMs) });
-  }
-
   function breakTipAttrs(sg) {
     const kindTxt = sg.active ? '已折叠超长连续时段' : '已折叠无区间记录时段';
     const head = `${kindTxt} · ${fmtDur(sg.dtSec)}`;
@@ -955,9 +948,15 @@ function renderHarnessTimeline(el, tl, opts) {
       const unalignedRecDur = (run.receipt_spans || [])
         .filter(r => r.clock_domain !== 'coordinator_aligned' && r.duration_s != null)
         .reduce((s, r) => s + Number(r.duration_s || 0), 0);
-      const recChip = unalignedRecDur > 0
-        ? `<span class="tl-mini-chip amber" title="仅记录进程耗时或远端时钟，未推测起止时刻叠加到协调者轴">回执仅有耗时 ${fmtDur(unalignedRecDur)}</span>`
-        : '';
+      const hoverText = [runActivity(run), durTxt,
+        taskClockRange(run.admitted_at, run.ended_at, timingStatusLabel(run.timing_status)),
+        pendingJobs.length && '等待终态回执' + lastJob, livePhaseText(run), phaseTotals(run),
+        unalignedRecDur > 0 && '回执仅有耗时 ' + fmtDur(unalignedRecDur)].filter(Boolean).join(' · ');
+      const bands = new Map();
+      const band = sp => sp.layer === 'gap' ? 'run' : sp.layer === 'worker' && sp.phase === 'compile' ? 'compile' : sp.layer;
+      for (const key of ['run','reservation','job','receipt','worker','compile','activity']) {
+        if (bars.some(sp => band(sp) === key)) bands.set(key, bands.size);
+      }
 
       let barsHtml = '';
       if (ctx) {
@@ -1031,7 +1030,7 @@ function renderHarnessTimeline(el, tl, opts) {
           if (sp.isPoint) cls += ' is-point';
           if (hasBreak) cls += ' has-break';
 
-          return `<div class="${cls}" style="left:${x1.toFixed(2)}px;width:${w.toFixed(2)}px;${bgStyle}" data-run-id="${esc(run.run_id)}" data-tl-head="${esc(tipHead)}" data-tl-body="${esc(tipBody)}"><span class="tl-bar-text">${esc(inlineTxt)}</span></div>`;
+          return `<div class="${cls}" style="left:${x1.toFixed(2)}px;width:${w.toFixed(2)}px;top:${5 + 18 * bands.get(band(sp))}px;${bgStyle}" data-run-id="${esc(run.run_id)}" data-tl-head="${esc(tipHead)}" data-tl-body="${esc(tipBody)}"><span class="tl-bar-text">${esc(inlineTxt)}</span></div>`;
         }).join('');
       }
 
@@ -1039,19 +1038,13 @@ function renderHarnessTimeline(el, tl, opts) {
         ? `<div class="tl-untimed-msg">${esc(timingStatusLabel(run.timing_status))}${run.ended_at ? ' · 终态于 ' + esc(fmtShortIso(run.ended_at)) : ''}（缺少可定位区间）</div>`
         : '';
 
-      return `<div class="tl-row ${isSel ? 'selected' : ''}">
+      return `<div class="tl-row tl-compact-row ${isSel ? 'selected' : ''}">
         <div class="tl-session-cell tl-task-label">
-          <div class="tl-session-top"><strong>${esc(runActivity(run))}</strong>
-            <button type="button" class="tl-detail-link" data-run-id="${esc(run.run_id)}" aria-label="${esc(run.run_id)} 详情">详情</button>
-          </div>
-          <div class="tl-task-clock">${esc(run.run_id)} · ${esc(durTxt)}</div>
-          <div class="tl-task-clock">${esc(taskClockRange(run.admitted_at, run.ended_at, timingStatusLabel(run.timing_status)))}</div>
-          ${recChip}
-          ${pendingJobs.length ? `<div class="tl-task-clock">等待终态回执${esc(lastJob)}</div>` : ''}
-          ${livePhaseLabel(run)}
-          ${(run.phase_spans || []).length ? `<div class="tl-task-clock">${esc(phaseTotals(run))}</div>` : ''}
+          <button type="button" class="tl-run-link" data-run-id="${esc(run.run_id)}" data-tl-head="${esc(run.run_id)}"
+            data-tl-body="${esc(hoverText)}" aria-label="${esc(run.run_id)} 详情" aria-description="${esc(hoverText)}">${esc(run.run_id)}</button>
+          ${run.duration_s != null ? `<small>${esc(fmtDur(run.duration_s))}</small>` : ''}
         </div>
-        <div class="tl-lane tl-task-lane ${bars.some(s => s.layer === 'worker') ? 'has-worker-phases' : ''} ${bars.some(s => s.layer === 'activity') ? 'has-activities' : ''}" style="width:${trackW}px">${bgGridHtml || ''}${barsHtml}${emptyLaneMsg}</div>
+        <div class="tl-lane tl-task-lane" style="width:${trackW}px;min-height:${Math.max(32, 9 + 18 * bands.size)}px">${bgGridHtml || ''}${barsHtml}${emptyLaneMsg}</div>
       </div>`;
     },
   }));
@@ -1113,6 +1106,20 @@ function renderTimeline(opts) {
   }
   if (harnessTl) {
     renderHarnessTimeline(el, harnessTl, opts);
+    el.querySelector('.kb-activity')?.remove();
+    const knowledge = harnessTl.knowledge_activity || [];
+    if (knowledge.length) {
+      const panel = document.createElement('section');
+      panel.className = 'section kb-activity';
+      panel.innerHTML = '<div class="section-title">知识查阅与采用</div>' + knowledge.map(event =>
+        `<details><summary>${esc(event.at)} · ${esc(event.run)} · ${esc(event.kind === 'created' ? '创建 ' + event.card : event.card ? '读取 ' + event.card : '搜索 ' + (event.query || '全部'))}</summary>
+        ${event.card ? '' : esc((event.hits || []).join(', '))}
+        ${event.card && event.kind !== 'created' && !event.citations.length ? '未声明采用' : ''}
+        ${event.citations.map(c => `<div><button class="oh-chip-btn" data-jump-attempt="${esc(c.candidate)}">${esc(c.candidate)}</button> · ${esc(c.run)} · ${esc(c.hypothesis)} · ${esc(c.contribution)}
+        ${c.error ? esc(c.error) : Object.entries(c.cases || {}).map(([name, values]) => `<small>${esc(name)} · ${esc(values[1].toFixed(3))} ms · ${esc(values[2].toFixed(2))}×</small>`).join(' ')}
+        </div>`).join('')}</details>`).join('');
+      el.prepend(panel);
+    }
     const missing = harnessTl.missing_timeline_runs || [];
     if (missing.length) {
       const notice = document.createElement('div');

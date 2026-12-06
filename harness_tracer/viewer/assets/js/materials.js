@@ -50,7 +50,17 @@ function materialDoc(body, item, files) {
       }
       html.push(`<div class="material-table"><table><thead><tr>${header}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`);
     } else if (/^#{1,6}\s/.test(line)) {
-      html.push('<h3>' + inline(line.replace(/^#+\s+/, '')) + '</h3>');
+      const level = Math.min(6, line.match(/^#+/)[0].length + 2);
+      html.push(`<h${level}>${inline(line.replace(/^#+\s+/, ''))}</h${level}>`);
+    } else if (/^(?:[-*+]\s+|\d+\.\s+)/.test(line)) {
+      const ordered = /^\d/.test(line);
+      const marker = ordered ? /^\d+\.\s+/ : /^[-*+]\s+/;
+      const tag = ordered ? 'ol' : 'ul';
+      const items = [inline(line.replace(marker, ''))];
+      while (i + 1 < lines.length && marker.test(lines[i + 1].trim())) items.push(inline(lines[++i].trim().replace(marker, '')));
+      html.push(`<${tag}>${items.map(text => '<li>' + text + '</li>').join('')}</${tag}>`);
+    } else if (/^>\s?/.test(line)) {
+      html.push('<blockquote>' + inline(line.replace(/^>\s?/, '')) + '</blockquote>');
     } else {
       html.push('<p>' + inline(line) + '</p>');
     }

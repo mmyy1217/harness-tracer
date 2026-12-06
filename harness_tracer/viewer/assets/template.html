@@ -51,6 +51,7 @@ __STYLES__</style>
 </div>
 
 <div class="main">
+  <aside id="knowledge-column" aria-label="知识卡片" hidden></aside>
   <div id="dag-viewport" class="viewport">
     <div id="harness-empty" class="graph-empty" role="status" hidden></div>
     <div id="canvas-stage" class="canvas-stage">
@@ -84,6 +85,10 @@ __STYLES__</style>
   <div id="materials-view" class="materials-view hidden"></div>
   <div id="matrix-view" class="matrix-view hidden"></div>
 
+  <svg id="knowledge-lines" aria-hidden="true"><defs>
+    <marker id="kb-use" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#14b8a6"/></marker>
+    <marker id="kb-create" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#ab83ed"/></marker>
+  </defs><g></g></svg>
   <div id="drawer-resizer" class="drawer-resizer hidden" title="拖动调整边栏宽度"></div>
   <aside id="detail-drawer" class="drawer hidden">
     <div class="drawer-head">

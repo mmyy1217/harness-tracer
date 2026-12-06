@@ -3687,3 +3687,44 @@ def test_preview_selfcheck_repairs_file_only_lag_and_reports_persistent_mismatch
     assert preview.check(6060, force=True)["state"] == "current"
     assert (project / "search/tree.json").read_bytes() == before
     assert preview.check(6061)["state"] == "inactive"
+
+
+def test_source_indexes_capture_historical_bytes_under_original_path(tmp_path):
+    project = _build_harness_project(tmp_path)
+    tree_path = project / "search/tree.json"
+    tree = json.loads(tree_path.read_text())
+    tree.update(candidates={}, runs={}, best=None, events=[])
+    prefix = str(project.relative_to(tmp_path))
+    for n in range(2):
+        cid = f"C{n}"
+        content = f"version = {n}\n"
+        entry = _write_file(tmp_path, "src/kernel.py", content)
+        # The second snapshot has a different basename but the same content address.
+        filename = "kernel.py" if n == 0 else "source.py"
+        _write_file(tmp_path, f"{prefix}/snapshots/{entry['sha256']}/{filename}", content)
+        index = _write_json(tmp_path, f"{prefix}/{cid}-sources.json",
+                            {"schema": "operator-harness/artifact-index@1", "files": [entry]})
+        manifest = _md(cid, {"contract": "operator-harness/candidate@2", "project_id": "topk",
+                             "candidate_id": cid, "search_node_id": "N0",
+                             "source": index["path"], "source_sha256": index["sha256"]})
+        tree["candidates"][cid] = {"search_node_id": "N0", "manifest":
+                                   _write_file(tmp_path, f"{prefix}/{cid}.md", manifest)}
+    tree_path.write_text(json.dumps(tree))
+    (tmp_path / "src/kernel.py").write_text("version = 151\n")
+    args = ["--json", "sync-harness", "--project-dir", str(project)]
+    rc, _, err = _run_cli(args)
+    assert rc == 0, err
+    store = TraceStore(base_dir=tmp_path / ".agent-tracing", trace_id="harness-topk", workspace_root=tmp_path)
+    for n, att in enumerate(build_dag(store)["attempts"]):
+        snapshot, = [a for i in att["items"] for a in i["artifacts"] if a["kind"] == "code_snapshot"]
+        assert snapshot["path"] == "src/kernel.py"
+        assert (store.artifacts_dir / snapshot["snapshot"]).read_text() == f"version = {n}\n"
+
+    copy = next((project / "snapshots").glob("*/kernel.py"))
+    copy.write_text("corrupt")
+    assert _run_cli(args)[0] != 0
+    copy.unlink()
+    copy.parent.rmdir()
+    rc, out, err = _run_cli(args)
+    assert rc == 0, err
+    assert json.loads(out)["warning_count"] >= 1

@@ -846,8 +846,6 @@ function renderUnifiedHarnessDag() {
     }
   });
 
-  let maxX = 800, maxY = 500;
-  let minX = Infinity, minY = Infinity, boundMaxX = -Infinity, boundMaxY = -Infinity;
   let cursorY = 0;
   const layerBands = [];
   for (const lk of layerKeys) {
@@ -857,12 +855,6 @@ function renderUnifiedHarnessDag() {
       p.y = cursorY;
       if (cardsById[sn.id]) cardsById[sn.id].style.top = cursorY + 'px';
       rowMaxH = Math.max(rowMaxH, p.h);
-      minX = Math.min(minX, p.x);
-      minY = Math.min(minY, p.y);
-      boundMaxX = Math.max(boundMaxX, p.x + p.w);
-      boundMaxY = Math.max(boundMaxY, p.y + p.h);
-      maxX = Math.max(maxX, p.x + p.w + 160);
-      maxY = Math.max(maxY, p.y + p.h + 140);
     }
     layerBands.push({ lk, top: cursorY, bottom: cursorY + rowMaxH });
     cursorY += rowMaxH + TREE_V_GAP;
@@ -895,12 +887,6 @@ function renderUnifiedHarnessDag() {
     foldedCandToStrategy,
     intraTrackPlans,
     layerBands,
-    minX,
-    minY,
-    boundMaxX,
-    boundMaxY,
-    maxX,
-    maxY,
   };
   renderUnifiedSvgEdges();
   applyTransform();
@@ -929,12 +915,6 @@ function renderUnifiedSvgEdges() {
     foldedCandToStrategy,
     intraTrackPlans,
     layerBands,
-    minX,
-    minY,
-    boundMaxX,
-    boundMaxY,
-    maxX,
-    maxY,
   } = ctx;
 
   // Dual-layer SVG:
@@ -1154,12 +1134,6 @@ function renderUnifiedSvgEdges() {
     });
   }
 
-  const gMinX = isFinite(minX) ? minX : 0;
-  const gMaxX = isFinite(boundMaxX) ? boundMaxX : maxX;
-  let routeMinX = gMinX;
-  let routeMaxX = gMaxX;
-  let routeMinY = isFinite(minY) ? minY : 0;
-  let routeMaxY = isFinite(boundMaxY) ? boundMaxY : maxY;
 
   const routedItems = [];
 
@@ -1375,11 +1349,13 @@ function renderUnifiedSvgEdges() {
       }
     }
 
-    // Type 3: guaranteed outer left/right canvas highway fallback (also gives wide pill room for cross-branch edges!)
-    const preferLeftOuter = (p1.x + p2.x) <= (gMinX + gMaxX - p1.w);
-    const outerTries = preferLeftOuter
-      ? [{ side: 'left', base: gMinX - 42, dir: -1 }, { side: 'right', base: gMaxX + 42, dir: 1 }]
-      : [{ side: 'right', base: gMaxX + 42, dir: 1 }, { side: 'left', base: gMinX - 42, dir: -1 }];
+    // Try wider local tracks for edges with crowded labels.
+    const localLeft = Math.min(p1.x, p2.x);
+    const localRight = Math.max(p1.x + p1.w, p2.x + p2.w);
+    const outerTries = [
+      {side: 'left', base: localLeft - 42, dir: -1},
+      {side: 'right', base: localRight + 42, dir: 1},
+    ];
     for (const ot of outerTries) {
       for (let k = 0; k < 24; k++) {
         const vx = ot.base + ot.dir * k * 16;
@@ -1406,8 +1382,8 @@ function renderUnifiedSvgEdges() {
     }
 
     if (!candidates.length) {
-      // Absolute last-resort outer lane
-      const vx = gMinX - 60 - vTracks.length * 14;
+      // Keep the last-resort track local even on crowded graphs.
+      const vx = localLeft - 32;
       const pts = [[r1.x, y1], [vx, y1], [vx, y2], [r2.x, y2]];
       pushCandidate('left', 'left', pts, [{ x: vx, yLo: Math.min(y1, y2), yHi: Math.max(y1, y2) }], [], 200);
     }
@@ -1493,12 +1469,6 @@ function renderUnifiedSvgEdges() {
 
   for (const it of routedItems) {
     const { edge: e, pts, srcA, dstA } = it;
-    for (const pt of pts) {
-      routeMinX = Math.min(routeMinX, pt[0] - 18);
-      routeMaxX = Math.max(routeMaxX, pt[0] + 18);
-      routeMinY = Math.min(routeMinY, pt[1] - 16);
-      routeMaxY = Math.max(routeMaxY, pt[1] + 16);
-    }
 
     const d = roundedOrthogonalPath(pts, it.intra ? 6 : 10);
     // Keep hit-target slightly trimmed off sub-card interior by starting at a 4px outward stub
@@ -1582,10 +1552,6 @@ function renderUnifiedSvgEdges() {
       const spot = findCleanPillOnPoints(pts, bw, bh);
       if (spot && spot.clear) {
         placedPills.push({ x: spot.x, y: spot.y, w: bw, h: bh });
-        routeMinX = Math.min(routeMinX, spot.x - bw / 2 - 14);
-        routeMaxX = Math.max(routeMaxX, spot.x + bw / 2 + 14);
-        routeMinY = Math.min(routeMinY, spot.y - bh / 2 - 12);
-        routeMaxY = Math.max(routeMaxY, spot.y + bh / 2 + 12);
         const textCol = it.isPivot ? 'var(--day-red, #fecaca)' : 'var(--day-blue, #dbeafe)';
         pillsHtml += `<g opacity="${opacity}" style="pointer-events:none">
           <rect x="${(spot.x - bw / 2).toFixed(1)}" y="${(spot.y - bh / 2).toFixed(1)}" width="${bw}" height="${bh}" rx="10" fill="var(--day-paper, #0d1424)" stroke="${strokeCol}" stroke-opacity="0.78" stroke-width="1.15"/>
@@ -1597,31 +1563,7 @@ function renderUnifiedSvgEdges() {
 
   candSvgHtml += pillsHtml;
 
-  const svgMinX = Math.min(0, Math.floor(routeMinX - 40));
-  const svgMaxX = Math.max(maxX, Math.ceil(routeMaxX + 60));
-  const svgMinY = Math.min(0, Math.floor(routeMinY - 24));
-  const svgMaxY = Math.max(maxY, Math.ceil(routeMaxY + 40));
-  const svgW = svgMaxX - svgMinX;
-  const svgH = svgMaxY - svgMinY;
-
-  function syncSvgBox(svgEl, htmlStr) {
-    if (!svgEl) return;
-    svgEl.setAttribute('width', svgW);
-    svgEl.setAttribute('height', svgH);
-    svgEl.setAttribute('viewBox', `${svgMinX} ${svgMinY} ${svgW} ${svgH}`);
-    svgEl.style.left = `${svgMinX}px`;
-    svgEl.style.top = `${svgMinY}px`;
-    svgEl.innerHTML = htmlStr;
-  }
-
-  if (candSvg === edgesSvg) {
-    syncSvgBox(edgesSvg, stratSvgHtml + candSvgHtml);
-  } else {
-    syncSvgBox(edgesSvg, stratSvgHtml);
-    syncSvgBox(candSvg, candSvgHtml);
-  }
-
-  state.bounds = isFinite(minX)
-    ? { minX: routeMinX, minY: routeMinY, maxX: routeMaxX, maxY: routeMaxY }
-    : { minX: 0, minY: 0, maxX, maxY };
+  edgesSvg.innerHTML = stratSvgHtml + (candSvg === edgesSvg ? candSvgHtml : '');
+  if (candSvg !== edgesSvg) candSvg.innerHTML = candSvgHtml;
+  sizeDagCanvas([...new Set([edgesSvg, candSvg])], pos, subPos);
 }

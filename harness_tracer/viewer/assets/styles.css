@@ -1038,3 +1038,21 @@
 }
 .tl-task-lane .source-gap .tl-bar-text { color: inherit; }
 .tl-lane .source-control { background: var(--accent); }
+
+#knowledge-column { flex: 0 0 clamp(152px,16vw,250px); min-width:0; overflow:auto; padding:14px 12px; border-right:1px solid var(--border); color:var(--text-bright); }
+#knowledge-column h2 { font-size:14px; margin:0 0 12px; }
+.kb-card { border-top:1px solid var(--border); padding:9px 0; overflow-wrap:anywhere; font-size:12px; }
+.kb-card summary { cursor:pointer; font-weight:600; }
+.kb-card summary small { color:var(--muted); margin-right:7px; }
+.kb-prose { margin:8px 0 2px; line-height:1.55; font-size:12px; }
+.kb-prose p, .kb-prose ul, .kb-prose ol { margin:.45em 0; }
+.kb-prose ul, .kb-prose ol { padding-left:1.4em; }
+.kb-prose :is(h3,h4,h5,h6) { margin:.8em 0 .35em; line-height:1.3; }
+.kb-prose pre { overflow:auto; padding:8px; background:var(--surface); }
+.kb-prose blockquote { margin:.6em 0; padding-left:8px; border-left:2px solid var(--accent); }
+.tl-row.tl-compact-row { min-height:32px; }
+.tl-compact-row .tl-task-label { flex-direction:row; align-items:center; justify-content:space-between; gap:8px; padding-block:3px; }
+.tl-run-link { min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border:0; padding:2px 0; background:transparent; color:var(--text-bright); font:inherit; }
+.tl-task-label small { white-space:nowrap; color:var(--muted); font-variant-numeric:tabular-nums; }
+#knowledge-lines { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:7; fill:none; stroke-width:1.4; }
+@media(max-width:760px) { #knowledge-column { flex-basis:110px; padding:8px; } }

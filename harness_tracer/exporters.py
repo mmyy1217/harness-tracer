@@ -88,6 +88,8 @@ def format_summary(dag: Dict[str, Any]) -> str:
         f"{best_part}{prom_part}{sel_part} | Measured phase time: {timing}{tok_part}"
     )
     lines.append("")
+    for run in dag.get("active_runs", []):
+        lines.append(f"Active run: {run.get('attempt_id') or '-'} {run.get('primitive') or ''} {run.get('cmd', '')}")
     lines.append("Attempts (Global DAG):")
     if not attempts:
         lines.append("  (none)")
@@ -196,7 +198,7 @@ def export_mermaid(dag: Dict[str, Any]) -> str:
         att_time = _fmt_dur(_attempt_measured_dur(att)) if att.get("timeline") else "unknown"
         label = (
             f"{star}{_mermaid_escape(aid)}: {_mermaid_escape(att['title'])}"
-            f"<br/>[{_mermaid_escape(att.get('status', 'running'))}] compiles={stats.get('compile_count', 0)} "
+            f"<br/>[{_mermaid_escape(att.get('status', 'running'))}] compiles={stats.get('compile_count') or 'uncollected'} "
             f"time={att_time}"
         )
         if metrics_str != "-":

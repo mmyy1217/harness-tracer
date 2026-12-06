@@ -67,10 +67,11 @@ from .harness.contracts import (
     summarize_receipt_timing,
 )
 from .harness.measurements import collect_measurements
+from .harness import lightweight
 from .harness.materials import collect_materials
 from .harness.strategies import case_assignments, reviewed_origins, strategy_labels
 from .harness.projections import build_comparison_groups
-from .harness.tilelang_history import add_tilelang_bench_phases
+from .harness.tilelang_history import add_tilelang_bench_phases, collect_native_runs, knowledge_activity
 from .harness.timeline import extract_harness_timeline
 from .renderer import VIEWER_ASSETS_SIG, render_html, write_html_atomic
 from .store import TraceStore, atomic_write_json, sha256_file, utc_now
@@ -133,6 +134,16 @@ def find_harness_managed_trace_conflict(
     target_tid = str(trace_id or "").strip()
     if not target_tid:
         return None
+
+    project = resolved_base.parent
+    if (resolved_base.name == "tracing" and project.parent.name == ".tilelang-harness"
+            and target_tid == f"harness-{project.name}" and not (project / "project.json").exists()):
+        index = project / "search/tree.json"
+        if index.resolve() == index and index.is_file():
+            record = _read_json(index, "search/tree.json")
+            if record.get("schema") == lightweight.SCHEMA and record.get("project_id") == project.name:
+                return dict(project_id=project.name, project_dir=str(project),
+                            store_dir=str(resolved_base), trace_id=target_tid)
 
     candidate_manifests: List[Path] = []
     seen_manifests: Set[Path] = set()
@@ -343,7 +354,14 @@ def _sync_harness_project_locked(
             if path.is_file() and path.resolve() == path:
                 stat = path.stat()
                 report_versions[path.relative_to(resolved_project_dir).as_posix()] = [stat.st_size, stat.st_mtime_ns]
-    project_meta = _read_json(resolved_project_dir / "project.json", "project.json")
+    tree_path = resolved_project_dir / "search" / "tree.json"
+    project_path = resolved_project_dir / "project.json"
+    native = (resolved_project_dir.parent.name == ".tilelang-harness" and not tree_path.exists()
+              and any((resolved_project_dir / "runs").glob("*/history.jsonl")))
+    tree = None if native else _read_json(tree_path, "search/tree.json")
+    light = isinstance(tree, dict) and tree.get("schema") == lightweight.SCHEMA
+    project_meta = (dict(schema=SUPPORTED_PROJECT_SCHEMA, id=resolved_project_dir.name)
+                    if (native or light) and not project_path.exists() else _read_json(project_path, "project.json"))
     _require(isinstance(project_meta, dict), "project.json must be a JSON object")
     _require(
         project_meta.get("schema") == SUPPORTED_PROJECT_SCHEMA,
@@ -356,11 +374,11 @@ def _sync_harness_project_locked(
     )
 
     tree_path = resolved_project_dir / "search" / "tree.json"
-    tree = _read_json(tree_path, "search/tree.json")
+    tree = dict(schema="operator-harness/search@1", project_id=project_id) if native else tree
     _require(isinstance(tree, dict), "search/tree.json must be a JSON object")
     tree_schema = tree.get("schema")
     _require(
-        tree_schema in SUPPORTED_SEARCH_SCHEMAS,
+        light or tree_schema in SUPPORTED_SEARCH_SCHEMAS,
         f"unsupported search tree schema: {tree_schema!r}",
     )
     _require(
@@ -580,7 +598,9 @@ def _sync_harness_project_locked(
 
     with trace_store.batch():
         # 1. Sync registered candidates -> Attempts (distinct from execution runs!)
-        for cand_id, cinfo in ordered_candidates:
+        if light:
+            candidates_view.update(lightweight.project_candidates(resolved_project_dir, tree, trace_store))
+        for cand_id, cinfo in ([] if light else ordered_candidates):
             manifest_ref = cinfo.get("manifest")
             manifest_path = _verify_ref(workspace_root, resolved_project_dir, manifest_ref, f"candidate {cand_id}")
             cand_manifest_sha[cand_id] = str(manifest_ref["sha256"])
@@ -670,6 +690,7 @@ def _sync_harness_project_locked(
 
             # Candidate source snapshot + walkthrough detail -> Code Changes tab & auto parent-child Diff!
             # Track active manifest revision via `source_key` so A -> B -> A reverts cleanly and deleted files drop out.
+            source_warnings = []
             src_files = _extract_source_files(
                 workspace_root,
                 resolved_project_dir,
@@ -677,7 +698,9 @@ def _sync_harness_project_locked(
                 expected_sha256=cand_fields.get("source_sha256"),
                 require_sha256=not is_legacy_cand,
                 label=f"candidate {cand_id} source",
+                warnings_out=source_warnings,
             )
+            knowledge_warnings.extend(source_warnings)
             cand_contract = str(cand_fields.get("contract") or "").strip() or None
             raw_declared_source = str(cand_fields.get("source") or "").strip()
             declared_source = (
@@ -705,12 +728,15 @@ def _sync_harness_project_locked(
                 src_content_sig = declared_src_sha
             else:
                 src_content_sig = ",".join(
-                    f"{p}:{sha256_file(_safe_local_path(workspace_root, resolved_project_dir, p))}"
-                    for p in src_files
+                    f"{p}:{sha256_file(workspace_root / physical)}" for p, physical in src_files.items()
                 )
             src_rev = _short_digest(f"{src_content_sig}:{manifest_ref['sha256']}")
             cur_src_active = current_source_rev.get(src_source_key)
             cur_src_base = cur_src_active.split("#", 1)[0] if cur_src_active else None
+            if source_warnings and cur_src_base != src_rev:
+                # Retry an incomplete import when its snapshot becomes available.
+                missing = sorted(w["path"] for w in source_warnings)
+                src_rev = _short_digest(f"{src_rev}:{missing}")
             if cur_src_base != src_rev:
                 src_seq = source_rev_counts.get(src_source_key, 0) + 1
                 active_src_rev = src_rev if f"oh:cand-src:{cand_id}:{src_rev}" not in existing_ids else f"{src_rev}#{src_seq}"
@@ -718,9 +744,9 @@ def _sync_harness_project_locked(
                 current_source_rev[src_source_key] = active_src_rev
                 src_ev_id = f"oh:cand-src:{cand_id}:{active_src_rev}"
                 arts = []
-                for p in src_files:
+                for p, physical in src_files.items():
                     art = trace_store.reference_artifact(
-                        p, kind="code_snapshot", copy_if_small=True, max_copy_bytes=MAX_CODE_SNAPSHOT_BYTES
+                        physical, kind="code_snapshot", copy_if_small=True, max_copy_bytes=MAX_CODE_SNAPSHOT_BYTES
                     )
                     logical = _logical_code_path(p, project_id)
                     if logical != art.get("path"):
@@ -736,7 +762,7 @@ def _sync_harness_project_locked(
                     primitive="write_kernel",
                     title=f"候选 {cand_id} 源码清单",
                     attempt_id=cand_id,
-                    target=src_files[0] if src_files else manifest_ref["path"],
+                    target=next(iter(src_files), manifest_ref["path"]),
                     detail=cand_prose or node_hyp,
                     status="ok",
                     artifacts=arts,
@@ -1967,6 +1993,8 @@ def _sync_harness_project_locked(
                 {
                     "id": nid,
                     "parent": ninfo.get("parent"),
+                    "origin": ninfo.get("origin") or ("derived" if ninfo.get("parent") else "unknown"),
+                    "references": ninfo.get("references", []),
                     "status": str(ninfo.get("status") or "open"),
                     "is_current": nid == current_node_id,
                     "title": str(ninfo.get("title") or ""),
@@ -2066,6 +2094,7 @@ def _sync_harness_project_locked(
                 )
                 existing_ids.add(set_ev_id)
 
+    collect_native_runs(resolved_project_dir, runs, candidates_view, run_records, trace_store, light=light)
     after_events = trace_store.load_events()
     added_events = len(after_events) - before_count
 
@@ -2098,6 +2127,7 @@ def _sync_harness_project_locked(
         checked_at=sync_checked_at,
     )
     tl_warnings.extend(add_tilelang_bench_phases(resolved_project_dir, execution_timeline, checked_at=sync_checked_at, candidates=candidates_view))
+    execution_timeline["knowledge_activity"] = knowledge_activity(resolved_project_dir, candidates_view, nodes)
     execution_timeline["missing_timeline_runs"] = sorted(
         path.parent.name for path in (resolved_project_dir / "runs").glob("*/RESULT.md")
         if path.is_file() and path.resolve() == path and path.parent.name not in runs)

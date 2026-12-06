@@ -236,6 +236,37 @@ def _logical_code_path(rel_path: str, project_id: str) -> str:
     return m.group(1) if m else norm
 
 
+def _resolve_source_entry(workspace_root: Path, project_dir: Path, entry: Any, label: str,
+                          warnings_out: Optional[List[Dict[str, Any]]]) -> Optional[Path]:
+    _require(isinstance(entry, dict) and isinstance(entry.get("path"), str)
+             and isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]),
+             f"invalid {label} index entry")
+    name, digest = entry["path"], entry["sha256"]
+    live = _safe_local_path(workspace_root, project_dir, name)
+    directory = project_dir / "snapshots" / digest
+    _require(directory.resolve() == directory, f"unsafe snapshot directory for {label}")
+    if directory.is_dir():
+        copies = sorted(directory.iterdir(), key=lambda p: (p.name != Path(name).name, p.name))
+        for copy in copies:
+            if not copy.is_symlink() and copy.is_file() and sha256_file(copy) == digest:
+                return copy
+        _require(not copies, f"sha256 mismatch for {label} snapshot ({name})")
+
+    relative = live.relative_to(workspace_root)
+    _require(bool(relative.parts), f"invalid source path: {name}")
+    if relative.parts[0] in PROJECT_STATE_DIRS:
+        return _verify_ref(workspace_root, project_dir, entry, f"{label} index entry")
+    _require(not (workspace_root / name).is_symlink(), f"unsafe source symlink: {name}")
+    if live.is_file() and sha256_file(live) == digest:
+        return live
+    if warnings_out is not None:
+        warnings_out.append({
+            "kind": "missing_source_snapshot", "severity": "warning", "path": name,
+            "message": f"{label}: historical content unavailable for {name} ({digest})",
+        })
+    return None
+
+
 def _extract_source_files(
     workspace_root: Path,
     project_dir: Path,
@@ -243,13 +274,14 @@ def _extract_source_files(
     expected_sha256: Optional[str] = None,
     require_sha256: bool = False,
     label: str = "candidate source",
-) -> List[str]:
-    """Return verified workspace-relative source file paths from a file or `artifact-index@1` manifest."""
+    warnings_out: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Map logical workspace paths to verified physical paths from a file or `artifact-index@1` manifest."""
     if not source_path_str or not isinstance(source_path_str, str):
-        return []
+        return {}
     rel = source_path_str.strip()
     if not rel or rel.lower() in {"not_applicable", "none"}:
-        return []
+        return {}
     resolved = _safe_local_path(workspace_root, project_dir, rel)
     raw_path = workspace_root / Path(rel)
     _require(not raw_path.is_symlink(), f"{label} must not be a symlink: {rel}")
@@ -270,12 +302,13 @@ def _extract_source_files(
         if isinstance(idx, dict) and idx.get("schema") == "operator-harness/artifact-index@1":
             files = idx.get("files")
             _require(isinstance(files, list), f"invalid artifact-index files list in {label} ({rel})")
-            out: List[str] = []
+            out: Dict[str, str] = {}
             for entry in files:
-                _verify_ref(workspace_root, project_dir, entry, f"{label} index entry")
-                out.append(entry["path"])
+                physical = _resolve_source_entry(workspace_root, project_dir, entry, label, warnings_out)
+                if physical is not None:
+                    out[entry["path"]] = str(physical.relative_to(workspace_root))
             return out
-    return [rel]
+    return {rel: rel}
 
 
 def _parse_iso_instant(ts_str: str, label: str) -> float:

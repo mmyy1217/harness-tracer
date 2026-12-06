@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .guard import read_active_runs
 from .primitives import PHASE_COLORS, VISUAL_CATEGORIES, PrimitiveRegistry, edge_meta, phase_color
 from .store import TraceStore
 
@@ -258,9 +259,26 @@ def _uncovered_gaps(start: float, end: float, cuts: List[Tuple[float, float]]) -
     return gaps
 
 
-def _subtract_intervals(start: float, end: float, cuts: List[Tuple[float, float]]) -> float:
-    """Return total duration within [start, end] not covered by any interval in merged `cuts`."""
-    return sum(ge - gs for gs, ge in _uncovered_gaps(start, end, cuts))
+def _phase_coverage(spans: List[Dict[str, Any]]) -> Dict[str, float]:
+    """Attribute each observed second once, preferring item spans over enclosing phases."""
+    totals = defaultdict(float)
+    covered = []
+    priority = {"item": 0, "phase": 1, "gap": 2}
+    for span in sorted(spans, key=lambda s: (priority[s["source"]], s.get("start_epoch") or 0)):
+        start, end = span.get("start_epoch"), span.get("end_epoch")
+        if start is None or end is None:
+            # Duration-only receipts have no anchor and cannot be merged.
+            totals[span["phase"]] += span["duration_s"]
+        elif end > start:
+            # Inferred starts do not prove overlap with another task. An aggregate
+            # receipt may also cover disjoint runs within one much longer window.
+            duration = span.get("duration_s", end - start)
+            if not span.get("inferred_start"):
+                gaps = _uncovered_gaps(start, end, covered)
+                duration = min(duration, sum(b - a for a, b in gaps))
+            totals[span["phase"]] += duration
+            covered = _merge_intervals([*covered, (start, end)])
+    return totals
 
 
 def _auto_fold_loops(items: List[Dict[str, Any]], explicit_item_ids: Set[str]) -> List[Dict[str, Any]]:
@@ -602,6 +620,8 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
     meta = store.load_meta()
     explicit_timing_only = meta.get("timing_mode") == "explicit_spans_only"
     events = store.load_events()
+    active_runs = read_active_runs(store)
+    active_attempts = {run.get("attempt_id") for run in active_runs}
 
     registry = PrimitiveRegistry()
     attempts_map: Dict[str, Dict[str, Any]] = {}
@@ -777,7 +797,9 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                     upd_cand = {"ts": ev_ts, "ts_unknown": bool(ev.get("ts_unknown"))}
                     for mk, mv in ev["metrics"].items():
                         prev_m = att["_metric_items"].get(mk)
-                        if prev_m is None or _is_newer_item(upd_cand, prev_m, preserve_order=explicit_timing_only):
+                        first_explicit = (mk == meta.get("primary_metric")
+                                          and att["metric_sources"].get(mk, {}).get("kind") != "attempt_updated")
+                        if first_explicit or prev_m is None or _is_newer_item(upd_cand, prev_m, preserve_order=explicit_timing_only):
                             att["_metric_items"][mk] = upd_cand
                             att["metrics"][mk] = mv
                             src_info: Dict[str, Any] = {
@@ -854,6 +876,8 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                         _bump_attempt_ts(aid, ev.get("ended_at") or ev_ts)
                     if item["metrics"]:
                         for mk, mv in item["metrics"].items():
+                            if mk == meta.get("primary_metric") and att["metric_sources"].get(mk, {}).get("kind") == "attempt_updated":
+                                continue
                             prev_m = att["_metric_items"].get(mk)
                             if prev_m is None or _is_newer_item(item, prev_m, preserve_order=explicit_timing_only):
                                 att["_metric_items"][mk] = item
@@ -908,7 +932,8 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                             elif any(v == "improved" for v in checks.values()):
                                 att["status"] = "improved"
                             elif any(v in ("pass", "passed") for v in checks.values()):
-                                att["status"] = "passed"
+                                awaiting_perf = any(isinstance(k, tuple) and k[0] == "eval_accuracy" for k in checks) and not perf_pass_cases
+                                att["status"] = "running" if awaiting_perf else "passed"
             else:
                 global_items.append(item)
 
@@ -1109,8 +1134,11 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
         if git.get("commit"):
             commit_to_attempts[git["commit"]].append(aid)
 
+    explicit_code_targets = {e["target"] for e in edges if e["type"] == "code_from"}
     for aid in attempt_order:
         git = attempts_map[aid].get("git") or {}
+        if aid in explicit_code_targets or (git.get("dirty") and len(commit_to_attempts[git.get("commit")]) > 1):
+            continue
         parent_commit = git.get("parent_commit")
         if not parent_commit or parent_commit == git.get("commit"):
             continue
@@ -1170,8 +1198,7 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
             if end > start:
                 windows_by_actor[att["actor"]].append((aid, start, end))
 
-    global_phase_totals: Dict[str, float] = defaultdict(float)
-    global_measured_phase_totals: Dict[str, float] = defaultdict(float)
+    inferred_gap_spans = []
     unattributed_timed_attempts_s = 0.0
     unattributed_untimed_attempts_s = 0.0
     timed_attempt_count = 0
@@ -1234,41 +1261,13 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
         att["category_buckets"] = dict(buckets)
 
         # Phase timing summary & unattributed gap computation.
-        # Within the same actor, inner timed item spans (e.g. `run --phase compile`)
-        # are subtracted from enclosing outer `phase` spans to avoid double-counting,
-        # while distinct parallel actors preserve cumulative execution time.
         att_spans = sorted(
             spans_by_attempt.get(aid, []),
             key=lambda s: (s.get("start_epoch") or 0.0, s.get("span_id", "")),
         )
-        item_intervals_by_actor: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
-        for sp in att_spans:
-            if (
-                sp.get("source") == "item"
-                and sp.get("start_epoch") is not None
-                and sp.get("end_epoch") is not None
-                and sp["end_epoch"] > sp["start_epoch"]
-            ):
-                item_intervals_by_actor[sp.get("actor", "main")].append((sp["start_epoch"], sp["end_epoch"]))
-        merged_items_by_actor = {
-            act: _merge_intervals(ivs) for act, ivs in item_intervals_by_actor.items()
-        }
-
-        phase_totals: Dict[str, float] = defaultdict(float)
-        intervals: List[Tuple[float, float]] = []
-        for sp in att_spans:
-            eff_dur = float(sp["duration_s"])
-            if (
-                sp.get("source") == "phase"
-                and sp.get("start_epoch") is not None
-                and sp.get("end_epoch") is not None
-                and sp["end_epoch"] > sp["start_epoch"]
-            ):
-                cuts = merged_items_by_actor.get(sp.get("actor", "main"), [])
-                eff_dur = round(_subtract_intervals(sp["start_epoch"], sp["end_epoch"], cuts), 4)
-            phase_totals[sp["phase"]] += eff_dur
-            if sp.get("start_epoch") is not None and sp.get("end_epoch") is not None:
-                intervals.append((sp["start_epoch"], sp["end_epoch"]))
+        phase_totals = _phase_coverage(att_spans)
+        intervals = [(s["start_epoch"], s["end_epoch"]) for s in att_spans
+                     if s["start_epoch"] is not None and s["end_epoch"] is not None]
 
         start, end = attempt_windows.get(aid, (0.0, 0.0))
         wall_span = end - start
@@ -1297,6 +1296,7 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                     paused_raw += gdur
                 else:
                     unattributed_raw += gdur
+                    inferred_gap_spans.append({"source": "gap", "phase": "unattributed", "start_epoch": gs, "end_epoch": ge})
             unattributed = round(unattributed_raw, 4)
             paused_s = round(paused_raw, 4)
             if unattributed >= 0.05:
@@ -1331,11 +1331,6 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
         else:
             untimed_attempt_count += 1
             unattributed_untimed_attempts_s += unattr_dur
-        for pname, dur in rounded_phases.items():
-            global_phase_totals[pname] += dur
-        for pname, dur in measured_phase_totals.items():
-            global_measured_phase_totals[pname] += dur
-
         # Summary stats for compact Global Graph card
         active_items = [it for it in items if not it.get("superseded")]
         primary_items = [it for it in active_items if it.get("role") not in {"reference", "control"}]
@@ -1489,6 +1484,9 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
             last_blk = blocked_events[-1]
             att["blocked_reason"] = last_blk["error"] or last_blk["detail"] or last_blk["title"]
 
+        if aid in active_attempts:
+            att["status"] = "running"
+
         primary_metric_key = meta.get("primary_metric")
         perf_metrics = {
             mk: mv
@@ -1550,16 +1548,7 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                     att["evidence_quality_inferred"] = True
                     att["evidence_quality_source"] = "inferred"
 
-        if compile_count > 0:
-            compile_telemetry_status = "collected"
-        elif (
-            bool(acc_items)
-            or has_perf_measurement
-            or att.get("status") in {"passed", "improved", "measured", "regressed"}
-        ):
-            compile_telemetry_status = "uncollected"
-        else:
-            compile_telemetry_status = "none"
+        compile_telemetry_status = "collected" if compile_count else "uncollected"
 
         latest_item_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for it in primary_items:
@@ -1650,11 +1639,8 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
         att.pop("_check_items", None)
         att.pop("_metric_items", None)
 
-    # Include unattached (global) phase spans in global profiling
-    for sp in spans_by_attempt.get(None, []):
-        sd = float(sp["duration_s"])
-        global_phase_totals[sp["phase"]] += sd
-        global_measured_phase_totals[sp["phase"]] += sd
+    global_measured_phase_totals = _phase_coverage(phase_spans)
+    global_phase_totals = _phase_coverage([*phase_spans, *inferred_gap_spans])
 
     attempts_list = [attempts_map[aid] for aid in attempt_order]
 
@@ -1865,7 +1851,10 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
     for pname in global_phase_totals:
         resolved_phase_colors.setdefault(pname, phase_color(pname))
 
+    observed_intervals = [(s["start_epoch"], s["end_epoch"]) for s in phase_spans
+                          if s["start_epoch"] is not None and s["end_epoch"] is not None and not s.get("inferred_start")]
     global_profiling = {
+        "wall_coverage_s": round(sum(b - a for a, b in _merge_intervals(observed_intervals)), 4),
         "by_phase": {k: round(v, 4) for k, v in sorted(global_phase_totals.items(), key=lambda kv: -kv[1]) if v > 0},
         "measured_by_phase": {
             k: round(v, 4) for k, v in sorted(global_measured_phase_totals.items(), key=lambda kv: -kv[1]) if v > 0
@@ -1899,6 +1888,7 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
             "by_model": usage_by_model,
         },
         "event_count": len(events),
+        "active_runs": active_runs,
     }
     if isinstance(meta.get("operator_harness"), dict):
         harness = meta["operator_harness"]

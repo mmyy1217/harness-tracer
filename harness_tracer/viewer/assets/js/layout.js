@@ -262,3 +262,28 @@ function mergeParallelEdges(edges) {
   return merged;
 }
 
+
+// Use rendered SVG geometry so bends, labels and both edge layers share the node coordinate system.
+function sizeDagCanvas(layers, nodes, subnodes) {
+  const rects = Object.values(nodes).map(p => ({x: p.x, y: p.y, width: p.w || NODE_W, height: p.h}));
+  for (const layer of layers) rects.push(layer.getBBox());
+  const left = Math.floor(Math.min(...rects.map(r => r.x))) - 20;
+  const top = Math.floor(Math.min(...rects.map(r => r.y))) - 20;
+  const width = Math.ceil(Math.max(...rects.map(r => r.x + r.width))) - left + 20;
+  const height = Math.ceil(Math.max(...rects.map(r => r.y + r.height))) - top + 20;
+  const stage = document.getElementById('canvas-stage');
+  stage.style.width = width + 'px';
+  stage.style.height = height + 'px';
+  document.getElementById('nodes-layer').style.transform = `translate(${-left}px, ${-top}px)`;
+  for (const layer of layers) {
+    layer.style.left = layer.style.top = '0px';
+    layer.setAttribute('width', width);
+    layer.setAttribute('height', height);
+    layer.setAttribute('viewBox', `${left} ${top} ${width} ${height}`);
+  }
+  const shifted = positions => Object.fromEntries(Object.entries(positions).map(([id, p]) =>
+    [id, {...p, x: p.x - left, y: p.y - top}]));
+  state.nodePos = shifted(nodes);
+  state.subPos = shifted(subnodes);
+  state.bounds = {minX: 0, minY: 0, maxX: width, maxY: height};
+}

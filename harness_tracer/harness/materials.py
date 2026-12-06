@@ -177,8 +177,8 @@ def collect_materials(project, ordered_runs, candidates, run_records):
         try:
             paths = _extract_source_files(workspace, project, candidate.get("declared_source"),
                                           candidate.get("source_sha256"), require_sha256=True)
-            for path in paths:
-                entry = read("initial", cid + " · " + Path(path).name, workspace / path, rid)
+            for path, physical in paths.items():
+                entry = read("initial", cid + " · " + Path(path).name, workspace / physical, rid)
                 if entry and cid == evaluated:
                     entry["evaluated"] = True
         except (ValueError, OSError, RuntimeError):

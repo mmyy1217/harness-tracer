@@ -8,7 +8,6 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
-from .checker import check_trace, format_check_report
 from .store import TraceStore, atomic_write_json
 
 
@@ -57,6 +56,9 @@ def register_active_run(
     actor: Optional[str] = None,
     cmd_label: str = "",
     now_epoch: Optional[float] = None,
+    *,
+    attempt_id: Optional[str] = None,
+    primitive: Optional[str] = None,
 ) -> Optional[str]:
     """Record an in-flight `harness-tracer run` so `guard` never flags active long benchmarks."""
     if not store.trace_id or not store.meta_path.exists():
@@ -70,9 +72,11 @@ def register_active_run(
         cleaned = _prune_active_runs(data, now)
         cleaned[run_id] = {
             "actor": eff_actor,
+            "attempt_id": attempt_id,
+            "primitive": primitive,
             "pid": os.getpid(),
             "started_epoch": now,
-            "cmd": cmd_label[:160],
+            "cmd": cmd_label,
         }
         atomic_write_json(path, cleaned)
     return run_id
@@ -104,6 +108,10 @@ def _prune_active_runs(data: Dict[str, Any], now: float) -> Dict[str, Any]:
             continue
         cleaned[rid] = info
     return cleaned
+
+
+def read_active_runs(store: TraceStore) -> List[Dict[str, Any]]:
+    return list(_prune_active_runs(_read_json_dict(store.trace_dir / ACTIVE_RUNS_FILE), time.time()).values())
 
 
 def _has_active_run_for_actor(store: TraceStore, actor: str, now: float) -> bool:
@@ -253,6 +261,8 @@ def run_guard_stop(
     eff_actor = store._effective_actor(actor)
     if not store.trace_id or not store.meta_path.exists():
         return 0, {"status": "no_active_trace", "blocked": False, "ok": True, "findings": []}
+
+    from .checker import check_trace, format_check_report
 
     report = check_trace(store, final=True)
     findings = report.get("findings") or []

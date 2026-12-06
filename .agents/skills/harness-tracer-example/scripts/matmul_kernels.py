@@ -94,12 +94,14 @@ DISPATCHED = (
     "from operator import mul\n\n\n"
     + GROUPED_BITPLANES.replace("def matmul(", "def grouped_matmul(")
     + "\n\n" + TRANSPOSE_DOT.replace("def matmul(", "def transposed_matmul(")
-    + f"""\n\nSHORT_DEPTH = {SHORT_DEPTH}
+    + f"""\n\nfrom tilelang_harness.bench import observe_route\n\nSHORT_DEPTH = {SHORT_DEPTH}
 
 
 def matmul(left, right):
     if len(right) <= SHORT_DEPTH:
+        observe_route("transposed")
         return transposed_matmul(left, right)
+    observe_route("grouped")
     return grouped_matmul(left, right)
 """
 )

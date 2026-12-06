@@ -45,11 +45,17 @@ function renderHeader() {
     countsEl.title = tipLines.join('\n');
   } else {
     countsEl.textContent =
-      `${(DAG.attempts || []).length} 次尝试 · ${hasMeasuredTiming ? '任务调度窗覆盖 ' + fmtDur(measuredTotalS) : covTxt}`;
+      `${(DAG.attempts || []).length} 次尝试 · ${hasMeasuredTiming ? (gp.wall_coverage_s > 0 ? '任务调度窗覆盖 ' + fmtDur(gp.wall_coverage_s) : '实测耗时 ' + fmtDur(measuredTotalS)) : covTxt}`;
     const unattrTipParts = [`${(DAG.edges || []).length} 条边`, covTxt];
     if ((gp.unattributed_timed_attempts_s || 0) > 0) unattrTipParts.push(`阶段间未归类间隔: ${fmtDur(gp.unattributed_timed_attempts_s)}`);
     if ((gp.unattributed_untimed_attempts_s || 0) > 0) unattrTipParts.push(`未计时尝试推断活跃间隔: ${fmtDur(gp.unattributed_untimed_attempts_s)}（不计入任务调度窗覆盖）`);
     countsEl.title = unattrTipParts.join(' · ');
+  }
+
+  const jobs = DAG.active_runs || [];
+  if (jobs.length) {
+    countsEl.textContent += ` · 运行中 ${jobs.length}`;
+    countsEl.title += "\n" + jobs.map(r => [r.attempt_id, r.primitive, r.cmd].filter(Boolean).join(" · ")).join("\n");
   }
 
   const gu = DAG.global_usage || {};
@@ -429,6 +435,7 @@ function switchView(v) {
     history.replaceState(null, '', location.pathname + location.search);
   }
   state.view = v;
+  renderKnowledgeColumn();
   document.getElementById('tab-materials').classList.toggle('active', v === 'materials');
   document.getElementById('materials-view').classList.toggle('hidden', v !== 'materials');
   state.drawerForcedInAltView = false;
@@ -484,6 +491,7 @@ function toggleLive() {
 }
 
 function applyTransform() {
+  queueKnowledgeLines();
   const stage = document.getElementById('canvas-stage');
   if (stage) {
     stage.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
@@ -507,7 +515,7 @@ function fitToView() {
   const padX = 56, padY = 52;
   const gw = Math.max(1, b.maxX - b.minX);
   const gh = Math.max(1, b.maxY - b.minY);
-  const s = Math.min(1.12, Math.max(0.25, Math.min((vw - padX * 2) / gw, (vh - padY * 2) / gh)));
+  const s = Math.min(1.12, Math.max(1, vw - padX * 2) / gw, Math.max(1, vh - padY * 2) / gh);
   state.scale = s;
   state.tx = (vw - gw * s) / 2 - b.minX * s;
   state.ty = Math.max(32, (vh - gh * s) / 2 - b.minY * s);
@@ -843,6 +851,10 @@ document.getElementById('drawer-body').addEventListener('click', e => {
   }
 });
 const tlViewEl = document.getElementById('timeline-view');
+tlViewEl.addEventListener('click', e => {
+  const jump = e.target.closest('.kb-activity [data-jump-attempt]');
+  if (jump) selectAttempt(jump.dataset.jumpAttempt, { switchToDag: true, focus: true });
+});
 tlViewEl.addEventListener('mousedown', e => {
   if (e.target.closest('.tl-toolbar, .tl-bottom')) return;
   const scroller = tlViewEl.querySelector('.tl-scroll');
@@ -935,18 +947,27 @@ tlViewEl.addEventListener('mousemove', e => {
   } else {
     updateTimelineHoverDom(null);
   }
-  const tipTarget = e.target.closest('.tl-bar, .tl-break-band, .tl-break-head');
+  const tipTarget = e.target.closest('[data-tl-head]');
   if (!tipTarget || !edgeTipEl) {
     if (edgeTipEl) edgeTipEl.style.display = 'none';
     return;
   }
+  showTimelineTip(tipTarget, e.clientX, e.clientY);
+});
+tlViewEl.addEventListener('focusin', e => {
+  if (!e.target.matches('.tl-run-link') || !edgeTipEl) return;
+  const rect = e.target.getBoundingClientRect();
+  showTimelineTip(e.target, rect.left, rect.bottom);
+});
+tlViewEl.addEventListener('focusout', () => { if (edgeTipEl) edgeTipEl.style.display = 'none'; });
+function showTimelineTip(tipTarget, x, y) {
   const head = tipTarget.getAttribute('data-tl-head') || '';
   const body = tipTarget.getAttribute('data-tl-body') || '';
   edgeTipEl.innerHTML = `<div class="et-head">${esc(head)}</div>${body ? `<div>${esc(body)}</div>` : ''}`;
   edgeTipEl.style.display = 'block';
-  edgeTipEl.style.left = Math.min(window.innerWidth - 360, e.clientX + 14) + 'px';
-  edgeTipEl.style.top = Math.min(window.innerHeight - 100, e.clientY + 14) + 'px';
-});
+  edgeTipEl.style.left = Math.min(window.innerWidth - 360, x + 14) + 'px';
+  edgeTipEl.style.top = Math.min(window.innerHeight - 100, y + 14) + 'px';
+}
 tlViewEl.addEventListener('mouseleave', () => {
   if (edgeTipEl) edgeTipEl.style.display = 'none';
   updateTimelineHoverDom(null);
@@ -1040,6 +1061,7 @@ function defaultSelectedAttemptId() {
   if (cmpGroups.length > 1 && DAG.promoted_attempt_id && attempts.some(a => a.id === DAG.promoted_attempt_id)) {
     return DAG.promoted_attempt_id;
   }
+  if (DAG.selected_attempt_id && attempts.some(a => a.id === DAG.selected_attempt_id)) return DAG.selected_attempt_id;
   if (DAG.best_attempt_id && attempts.some(a => a.id === DAG.best_attempt_id)) {
     return DAG.best_attempt_id;
   }
@@ -1054,15 +1076,26 @@ if (ohData()) {
 } else {
   state.foldLeaves = terminalLeaves().size >= 3 && terminalLeaves().size < (DAG.attempts || []).length;
   const defId = defaultSelectedAttemptId();
+  if (defId === DAG.selected_attempt_id || defId === DAG.best_attempt_id) {
+    if (terminalLeaves().has(defId)) state.foldLeaves = false;
+  }
   if (defId && !(state.foldLeaves && terminalLeaves().has(defId))) {
     state.selection = { kind: 'attempt', id: defId };
   }
 }
 renderAll();
 routeMaterials();
-fitToView();
+function initialViewport() {
+  fitToView();
+  if (state.scale >= 0.55) return;
+  if (state.selection.kind === 'attempt') focusAttempt(state.selection.id);
+  else if (ohData() && (DAG.selected_attempt_id || DAG.best_attempt_id)) {
+    selectAttempt(DAG.selected_attempt_id || DAG.best_attempt_id, {focus: true});
+  }
+}
+initialViewport();
 if (typeof requestAnimationFrame === 'function') {
-  requestAnimationFrame(() => fitToView());
+  requestAnimationFrame(initialViewport);
 }
 
 if (LIVE_API) {
@@ -1085,6 +1118,7 @@ if (LIVE_API) {
       const ohChanged = sig ? sig !== DAG.meta?.operator_harness_sig
         : JSON.stringify(fresh.operator_harness || null) !== JSON.stringify(DAG.operator_harness || null);
       const redraw = fresh.event_count !== DAG.event_count || ohChanged || fresh.status !== DAG.status
+        || JSON.stringify(fresh.active_runs) !== JSON.stringify(DAG.active_runs)
         || JSON.stringify(fresh.preview_health) !== JSON.stringify(DAG.preview_health);
       DAG = fresh;
       if (redraw) {

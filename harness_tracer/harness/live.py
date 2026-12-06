@@ -39,6 +39,8 @@ def _discrepancies(tree, dag, project_dir):
         "runs": (sorted(tree.get("runs", {})), sorted(r["run_id"] for r in runs)),
         "candidates": (sorted(tree.get("candidates", {})), sorted(candidates)),
     }
+    if tree.get("schema") == "tilelang-harness/search@1":
+        checks.pop("runs")  # Measurements live in append-only histories.
     issues = [dict(field=k, expected=a, actual=b) for k, (a, b) in checks.items() if a != b]
     newest = {}
     for event in events:
@@ -111,11 +113,15 @@ class HarnessPreview:
         self.retry_at = 0.0
 
     def config(self):
-        return json.loads((self.project / "project.json").read_bytes()).get("tracing") or {}
+        manifest = self.project / "project.json"
+        if not manifest.exists() and _file(self.tree):
+            if json.loads(self.tree.read_bytes()).get("schema") == "tilelang-harness/search@1":
+                return {"enabled": True}
+        return json.loads(manifest.read_bytes()).get("tracing") or {}
 
     def inputs(self):
         paths = {self.tree, self.project / "project.json"}
-        for pattern in ("runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
+        for pattern in ("runs/*/history.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
             paths.update(p for p in self.project.glob(pattern) if _file(p))
         return tuple(_stat(p) for p in sorted(paths | self.sources))
 

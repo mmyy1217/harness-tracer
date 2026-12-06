@@ -1,3 +1,14 @@
+function drawerMetric(items) {
+  const primary = DAG.meta?.primary_metric;
+  const entries = items.slice().reverse().flatMap(it => Object.entries(it.metrics || {}));
+  return entries.find(([key]) => key === primary) || entries[0];
+}
+
+function drawerMetricSuffix(att) {
+  const key = DAG.meta?.primary_metric;
+  return key && att.metrics?.[key] != null ? ` · ${key}=${fmtVal(att.metrics[key])}` : '';
+}
+
 function artifactHref(snapshotName) {
   if (!snapshotName || /[\/\\]|\.\./.test(snapshotName)) return null;
   const encoded = encodeURIComponent(snapshotName);
@@ -392,6 +403,8 @@ function renderStrategyDrawer(sn) {
     <div class="section-title"><span>search_node · search-plan@1</span>${sn.parent ? `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(sn.parent)}">↑ parent ${esc(sn.parent)}</button>` : ''}</div>
     <div class="oh-kv-grid">
       <div class="oh-kv-row"><span class="oh-kv-key">策略假设</span><span class="oh-kv-val">${esc(sn.hypothesis || '-')}</span></div>
+      <div class="oh-kv-row"><span class="oh-kv-key">策略来源</span><span>${esc(({independent:'独立提出',derived:'派生策略',unknown:'来源未知'})[sn.origin] || '来源未知')}</span></div>
+      ${(sn.references || []).map(ref => `<div class="item-meta">${esc(ref.kind)} · ${esc(ref.card || ref.source || ref.read_id)} · ${esc(ref.contribution)}</div>`).join('')}
       ${sn.scope ? `<div class="oh-kv-row"><span class="oh-kv-key">scope:</span><span class="oh-kv-val">${esc(sn.scope)}</span></div>` : ''}
       ${sn.status_reason ? `<div class="oh-kv-row"><span class="oh-kv-key">status_reason:</span><span class="oh-kv-val">${esc(sn.status_reason)}</span></div>` : ''}
     </div>
@@ -785,7 +798,7 @@ function renderHarnessCandidateDrawer(att, oh) {
   const descSource = ohCand.description ? 'CANDIDATE.md 说明' : (ohCand.mechanism_id ? '开发任务 · mechanism_id' : '追踪记录');
   const firstDescLine = candDesc ? (candDesc.split('\n').map(s => s.trim()).find(Boolean) || '') : '';
   const headTitle = firstDescLine || displayTitle(att);
-  document.getElementById('drawer-title').textContent = `${att.id}: ${headTitle}`;
+  document.getElementById('drawer-title').textContent = `${att.id}: ${headTitle}${drawerMetricSuffix(att)}`;
   const stEl = document.getElementById('drawer-status');
   if (stEl) {
     const st = att.status || 'running';
@@ -876,10 +889,22 @@ function renderHarnessCandidateDrawer(att, oh) {
 
   // Tab 1: `概览与验收` — 100% Operator Harness native primitives, all expanded by default.
   let html = renderCaseStrategies(oh, att.id);
+  if (ohCand.source_identity) {
+    html += Object.entries(ohCand.source_identity).map(([name, digest]) =>
+      `<div class="item-meta"><code>${esc(name)}</code> · SHA-256 <code>${esc(digest)}</code></div>`).join('');
+  }
   for (const result of (ohCand.bench_results || []).slice().reverse()) {
+    if (result.decision) {
+      const decision = result.decision;
+      html += `<section class="section"><div class="section-title">候选依据 · ${esc(result.run)}</div>
+        <div>${esc(decision.hypothesis)} · ${esc(decision.origin)}</div>
+        ${(decision.references || []).map(ref => `<div>${esc(ref.card || ref.source || '未匹配读取记录')} · ${esc(ref.contribution)}</div>`).join('')}</section>`;
+    }
+    if (result.error) html += `<div class="item-meta">${esc(result.run)} · ${esc(result.error)}</div>`;
+    for (const path of result.profiles || []) html += `<div class="item-meta">Profile · <code>${esc(path)}</code></div>`;
     const rows = Object.entries(result.cases).map(([name, [base, measured, speedup]]) =>
-      `<tr><th>${esc(name)}</th><td>${base.toFixed(3)}</td><td>${measured.toFixed(3)}</td><td>${speedup.toFixed(2)}×</td></tr>`).join('');
-    html += `<section class="section"><div class="section-title">配对实测 · ${esc(result.run)}</div><table><thead><tr><th>用例</th><th>基线 ms</th><th>候选 ms</th><th>加速</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+      `<tr><th>${esc(name)}</th><td>${base.toFixed(3)}</td><td>${measured.toFixed(3)}</td><td>${speedup.toFixed(2)}×</td><td>${esc(ohCand.assignments?.cases?.[name]?.route || "未知")}</td><td>${esc((result.observed_routes?.[name] || []).join(", ") || "未知")}</td></tr>`).join('');
+    html += `<section class="section"><div class="section-title">配对实测 · ${esc(result.run)}</div><table><thead><tr><th>用例</th><th>基线 ms</th><th>候选 ms</th><th>加速</th><th>声明路径</th><th>精度校验观测路径</th></tr></thead><tbody>${rows}</tbody></table></section>`;
   }
 
   // 1. Candidate manifest (`candidate@2`) + native lineage + promotion (`tree.best`)
@@ -1164,7 +1189,7 @@ function renderDrawer() {
   if (resizer) resizer.classList.remove('hidden');
   drawer.style.width = state.drawerWidth + 'px';
 
-  document.getElementById('drawer-title').textContent = `${att.id}: ${displayTitle(att)}`;
+  document.getElementById('drawer-title').textContent = `${att.id}: ${displayTitle(att)}${drawerMetricSuffix(att)}`;
   const stEl = document.getElementById('drawer-status');
   if (stEl) {
     const st = att.status || 'running';
@@ -1400,7 +1425,7 @@ function renderDrawer() {
       const groupStatus = lastResult
         ? lastResult.status
         : (failCount > 0 ? 'failed' : (itemStatuses.length ? itemStatuses[itemStatuses.length - 1] : 'ok'));
-      const lastMetricItem = [...groupItems].reverse().find(x => x.metrics && Object.keys(x.metrics).length);
+      const metric = drawerMetric(groupItems);
       let statusChip = '<span class="pill" style="background:rgba(16,185,129,0.12);color:var(--day-green, #6ee7b7);border-color:rgba(16,185,129,0.32)" title="该组命令与操作均执行成功（不代表整体性能结论）">success</span>';
       if (groupStatus === 'failed') {
         statusChip = '<span class="status-badge st-failed">failed</span>';
@@ -1408,8 +1433,8 @@ function renderDrawer() {
         statusChip = `<span class="pill" style="color:var(--day-amber, #fcd34d);border-color:rgba(245,158,11,0.4)">success (${failCount} retries)</span>`;
       }
       let hint = `${groupItems.length}步`;
-      if (lastMetricItem) {
-        const [mk, mv] = Object.entries(lastMetricItem.metrics)[0];
+      if (metric) {
+        const [mk, mv] = metric;
         hint = `${groupItems.length}步 · ${mk}=${fmtVal(mv)}`;
       }
       const panel = isOpen
@@ -1478,6 +1503,8 @@ function renderDrawer() {
       }
       const hintParts = [`${caseRows.length} case`];
       if (totalDur > 0) hintParts.push(fmtDur(totalDur));
+      const metric = drawerMetric(groupItems);
+      if (metric) hintParts.push(`${metric[0]}=${fmtVal(metric[1])}`);
       const hint = hintParts.join(' · ');
 
       let panel = '';
@@ -1770,14 +1797,14 @@ function renderBlock(blk, itemLookup, childrenByParent, visited) {
     const strip = blk.iterations.map((it, idx) => {
       const itItems = (it.item_ids || []).map(id => itemLookup[id]).filter(Boolean);
       const failCount = itItems.filter(x => ['fail', 'failed', 'error'].includes(String(x.status || '').toLowerCase())).length;
-      const lastMetricItem = [...itItems].reverse().find(x => x.metrics && Object.keys(x.metrics).length);
+      const metric = drawerMetric(itItems);
       let hint = `${itItems.length}步`;
       if (it.status === 'failed') {
         hint = `${itItems.length}步 · 点击查看失败`;
       } else if (failCount > 0) {
         hint = `${itItems.length}步 · 含${failCount}次失败重试`;
-      } else if (lastMetricItem) {
-        const [mk, mv] = Object.entries(lastMetricItem.metrics)[0];
+      } else if (metric) {
+        const [mk, mv] = metric;
         hint = `${itItems.length}步 · ${mk}=${fmtVal(mv)}`;
       }
       const isAct = activeIter === Number(it.iteration) ? 'active' : '';
@@ -1810,7 +1837,7 @@ function renderBlock(blk, itemLookup, childrenByParent, visited) {
     const activeName = state.activeTreeBranch[blk.id] || null;
     const tabBtns = branches.map(br => {
       const brItems = (br.item_ids || []).map(id => itemLookup[id]).filter(Boolean);
-      const firstMetricEntry = brItems.flatMap(it => Object.entries(it.metrics || {}))[0];
+      const firstMetricEntry = drawerMetric(brItems);
       const metricTag = firstMetricEntry
         ? `<span class="br-metric">${esc(firstMetricEntry[0])}=${esc(fmtVal(firstMetricEntry[1]))}</span>`
         : '';

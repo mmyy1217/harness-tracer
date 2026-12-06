@@ -731,7 +731,11 @@ class TraceStore:
                     if existing.get("event_id") == event_id:
                         return existing
             eff_actor = self._effective_actor(actor)
-            aid = attempt_id or self._next_id("A", events, "attempt_id")
+            # Only creation events own IDs. A reference to a future attempt
+            # (e.g. an asynchronous result) must not reserve its number.
+            aid = attempt_id or self._next_id(
+                "A", [ev for ev in events if ev["type"] == "attempt_created"], "attempt_id"
+            )
             # Auto-close any dangling open phase belonging to the same actor on an earlier attempt
             # during live execution (ts is None) so finished attempts don't stay stuck as 'open'.
             # If the gap since the previous attempt's last activity exceeds 5 minutes (pause / handoff),
