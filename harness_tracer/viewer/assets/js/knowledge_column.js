@@ -40,7 +40,14 @@ function renderKnowledgeColumn() {
       `<details class="kb-card" data-kb-index="${i}"><summary><small>${[...card.kinds].map(k => k === 'use' ? '引用' : '生成').join(' · ')}</small>${esc(card.title)}</summary>
       <div class="material-prose kb-prose">${materialDoc(String(card.body || ''), {path:card.key}, oh.materials || [])}</div></details>`).join('');
   }
-  column.hidden = state.view !== 'dag' || !columnCards.length;
+  const hasCards = Boolean(columnCards.length);
+  const btn = document.getElementById('btn-knowledge');
+  if (btn) {
+    btn.style.display = (state.view === 'dag' && hasCards) ? '' : 'none';
+    btn.classList.toggle('active', Boolean(state.showKnowledge));
+    btn.textContent = state.showKnowledge ? '隐藏知识' : '显示知识';
+  }
+  column.hidden = state.view !== 'dag' || !hasCards || !state.showKnowledge;
   queueKnowledgeLines();
 }
 
@@ -52,32 +59,57 @@ function drawKnowledgeLines() {
   knowledgeFrame = 0;
   const column = document.getElementById('knowledge-column');
   const svg = document.getElementById('knowledge-lines');
+  if (!svg || !column) return;
   const group = svg.querySelector('g');
-  group.replaceChildren();
-  if (column.hidden) return;
+  if (!group) return;
+  if (column.hidden || !columnCards.length) {
+    if (group.childNodes.length) group.replaceChildren();
+    svg.style.display = 'none';
+    return;
+  }
+  svg.style.display = '';
+  const vpEl = document.getElementById('dag-viewport');
+  if (!vpEl) return;
   const area = svg.getBoundingClientRect();
-  const viewport = document.getElementById('dag-viewport').getBoundingClientRect();
-  for (const [i, card] of columnCards.entries()) {
-    const anchor = column.querySelector(`[data-kb-index="${i}"] summary`).getBoundingClientRect();
+  const viewport = vpEl.getBoundingClientRect();
+  const tx = state.tx || 0;
+  const ty = state.ty || 0;
+  const scale = state.scale || 1;
+  const nodePos = state.nodePos || {};
+  const subPos = state.subPos || {};
+
+  // Read left-column summary anchors once, then project graph endpoints purely from world coordinates
+  // (zero per-node querySelector / getBoundingClientRect layout thrashing during pan & zoom).
+  const summaries = column.querySelectorAll('.kb-card > summary');
+  const parts = [];
+  for (let i = 0; i < columnCards.length; i++) {
+    const summaryEl = summaries[i];
+    if (!summaryEl) continue;
+    const anchor = summaryEl.getBoundingClientRect();
     const endY = anchor.top + anchor.height / 2;
     if (endY < area.top || endY > area.bottom) continue;
+    const ex = anchor.right - area.left;
+    const ey = endY - area.top;
+    const card = columnCards[i];
     for (const link of card.links) {
-      const attr = link.strategy ? 'data-compound-id' : 'data-attempt-id';
-      const node = document.querySelector(`#nodes-layer [${attr}="${CSS.escape(link.id)}"]`);
-      if (!node) continue;
-      const bounds = node.getBoundingClientRect();
-      const startY = link.strategy ? bounds.top + Math.min(18, bounds.height / 2) : bounds.top + bounds.height / 2;
-      if (bounds.left < viewport.left || bounds.left > viewport.right || startY < viewport.top || startY > viewport.bottom) continue;
-      const x = bounds.left - area.left, y = startY - area.top;
-      const ex = anchor.right - area.left, ey = endY - area.top, mid = (x + ex) / 2;
+      const p = link.strategy ? nodePos[link.id] : (subPos[link.id] || nodePos[link.id]);
+      if (!p) continue;
+      const bLeft = viewport.left + tx + p.x * scale;
+      const bTop = viewport.top + ty + p.y * scale;
+      const bH = (p.h || 0) * scale;
+      const startY = link.strategy ? bTop + Math.min(18 * scale, bH / 2) : bTop + bH / 2;
+      if (bLeft < viewport.left || bLeft > viewport.right || startY < viewport.top || startY > viewport.bottom) continue;
+      const x = bLeft - area.left;
+      const y = startY - area.top;
+      const mid = (x + ex) / 2;
       const use = link.kind === 'use';
-      const path = document.createElementNS('http://www.w3.org/2000/svg','path');
-      path.setAttribute('d', use ? `M${ex} ${ey} C${mid} ${ey} ${mid} ${y} ${x} ${y}` : `M${x} ${y} C${mid} ${y} ${mid} ${ey} ${ex} ${ey}`);
-      path.setAttribute('stroke', use ? '#14b8a6' : '#ab83ed');
-      path.setAttribute('marker-end', use ? 'url(#kb-use)' : 'url(#kb-create)');
-      group.append(path);
+      const d = use
+        ? `M${ex.toFixed(1)} ${ey.toFixed(1)} C${mid.toFixed(1)} ${ey.toFixed(1)} ${mid.toFixed(1)} ${y.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)}`
+        : `M${x.toFixed(1)} ${y.toFixed(1)} C${mid.toFixed(1)} ${y.toFixed(1)} ${mid.toFixed(1)} ${ey.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+      parts.push(`<path d="${d}" stroke="${use ? '#14b8a6' : '#ab83ed'}" marker-end="url(#${use ? 'kb-use' : 'kb-create'})"/>`);
     }
   }
+  group.innerHTML = parts.join('');
 }
 
 const kbColumn = document.getElementById('knowledge-column');

@@ -4,6 +4,7 @@ const state = {
   drawerTab: 'flow',
   highlightBest: false,
   showRefEdges: true,
+  showKnowledge: true,
   collapsedStrategies: {},
   drawerWidth: Math.max(360, Math.round((typeof window !== 'undefined' ? window.innerWidth : 1280) * 0.5)),
   activeLoopIter: {},
@@ -52,10 +53,10 @@ const state = {
 const NODE_W = 256;
 const COMPOUND_W = 316;
 const NODE_H = 128;
-const COL_GAP = 104;
-const ROW_GAP = 44;
-const TREE_H_GAP = 132;
-const TREE_V_GAP = 94;
+const COL_GAP = 48;
+const ROW_GAP = 28;
+const TREE_H_GAP = 40;
+const TREE_V_GAP = 56;
 
 function isSelected(kind, id) {
   return Boolean(state.selection && state.selection.kind === kind && (id === undefined || state.selection.id === id));

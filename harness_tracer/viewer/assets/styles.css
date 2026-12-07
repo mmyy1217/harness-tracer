@@ -177,7 +177,20 @@
     background-size: 100% 100%, 24px 24px;
   }
   .viewport.dragging { cursor: grabbing; }
-  .canvas-stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
+  .canvas-stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+  .viewport.dag-lod-overview .node-card,
+  .viewport.dag-lod-overview .cand-subcard,
+  body.panning-canvas .node-card,
+  body.panning-canvas .cand-subcard,
+  body.zooming-canvas .node-card,
+  body.zooming-canvas .cand-subcard {
+    box-shadow: none !important;
+    transition: none !important;
+  }
+  body.panning-canvas svg.edges-layer path.edge-hit,
+  body.zooming-canvas svg.edges-layer path.edge-hit {
+    pointer-events: none !important;
+  }
   #nodes-layer { position: relative; z-index: 2; }
   svg.edges-layer { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; z-index: 1; }
   svg.edges-layer.cand-edges-layer { z-index: 5; }
@@ -210,6 +223,7 @@
     box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, 0.05);
     padding: 10px 12px 0 12px;
     cursor: pointer; user-select: none; overflow: visible;
+    contain: layout style;
     transition: box-shadow 0.15s ease, opacity 0.16s ease, border-color 0.15s ease, transform 0.12s ease;
   }
   .node-card:hover {

@@ -483,6 +483,11 @@ function toggleRefEdges() {
   renderDag();
 }
 
+function toggleKnowledge() {
+  state.showKnowledge = !state.showKnowledge;
+  renderKnowledgeColumn();
+}
+
 function toggleLive() {
   state.liveEnabled = !state.liveEnabled;
   state.liveDisconnected = true;
@@ -490,20 +495,50 @@ function toggleLive() {
   renderHeader();
 }
 
-function applyTransform() {
-  queueKnowledgeLines();
+let _transformRafId = 0;
+let _lastBgScale = null;
+let _zoomEndTimer = 0;
+
+function _flushTransform() {
+  _transformRafId = 0;
   const stage = document.getElementById('canvas-stage');
   if (stage) {
     stage.style.transform = `translate(${state.tx}px, ${state.ty}px) scale(${state.scale})`;
   }
   const vpEl = document.getElementById('dag-viewport');
   if (vpEl) {
-    const step = Math.max(10, 24 * state.scale);
-    vpEl.style.backgroundSize = `100% 100%, ${step}px ${step}px`;
-    vpEl.style.backgroundPosition = `0 0, ${state.tx}px ${state.ty}px`;
+    const isOverview = state.scale < 0.38;
+    vpEl.classList.toggle('dag-lod-overview', isOverview);
+    if (!isOverview) {
+      if (_lastBgScale !== state.scale) {
+        const step = Math.max(10, 24 * state.scale);
+        vpEl.style.backgroundSize = `100% 100%, ${step}px ${step}px`;
+        _lastBgScale = state.scale;
+      }
+      vpEl.style.backgroundPosition = `0 0, ${state.tx}px ${state.ty}px`;
+    }
   }
   const pct = document.getElementById('zoom-pct');
   if (pct) pct.textContent = Math.round(state.scale * 100) + '%';
+  drawKnowledgeLines();
+}
+
+function applyTransform() {
+  if (_transformRafId) {
+    cancelAnimationFrame(_transformRafId);
+    _transformRafId = 0;
+  }
+  _flushTransform();
+}
+
+function scheduleTransform() {
+  if (typeof requestAnimationFrame !== 'function') {
+    _flushTransform();
+    return;
+  }
+  if (!_transformRafId) {
+    _transformRafId = requestAnimationFrame(_flushTransform);
+  }
 }
 
 function fitToView() {
@@ -539,13 +574,20 @@ function zoomAt(clientX, clientY, factor) {
   const rect = vpEl.getBoundingClientRect();
   const mx = clientX - rect.left;
   const my = clientY - rect.top;
-  const nextScale = Math.min(2.5, Math.max(0.2, state.scale * factor));
+  const nextScale = Math.min(2.5, Math.max(0.05, state.scale * factor));
   const worldX = (mx - state.tx) / state.scale;
   const worldY = (my - state.ty) / state.scale;
   state.scale = nextScale;
   state.tx = mx - worldX * nextScale;
   state.ty = my - worldY * nextScale;
-  applyTransform();
+  document.body.classList.add('zooming-canvas');
+  if (_zoomEndTimer) clearTimeout(_zoomEndTimer);
+  _zoomEndTimer = setTimeout(() => {
+    _zoomEndTimer = 0;
+    document.body.classList.remove('zooming-canvas');
+    queueKnowledgeLines();
+  }, 140);
+  scheduleTransform();
 }
 
 function zoomBy(factor) {
@@ -612,7 +654,7 @@ window.addEventListener('mousemove', e => {
   if (state.dragging) {
     state.tx = state.dragOriginTx + dx;
     state.ty = state.dragOriginTy + dy;
-    applyTransform();
+    scheduleTransform();
   }
 });
 
@@ -645,6 +687,7 @@ window.addEventListener('mouseup', e => {
     state.dragMoved = false;
     vp.classList.remove('dragging');
     document.body.classList.remove('panning-canvas');
+    if (wasMoved) queueKnowledgeLines();
     // Plain click on empty canvas clears any active selection/drawer cleanly.
     if (!wasMoved && !onCard && !onHud && e.button === 0 && hasActiveSelection()) {
       closeDrawer();
