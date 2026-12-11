@@ -372,12 +372,24 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
               throw new Error('Missing synthetic orphan bucket');
             }
             const orderModel = {
-              candOwnerNode: new Map([['bench-first', 'parent'], ['bench-second', 'child']]),
-              codeEdges: [{source: 'bench-first', target: 'bench-second'}],
+              candOwnerNode: new Map([['bench-first', 'parent'], ['bench-second', 'child'], ['bench-third', 'sibling']]),
+              codeEdges: [
+                {source: 'bench-first', target: 'bench-second', type: 'code_from'},
+                {source: 'bench-first', target: 'bench-third', type: 'code_from'},
+              ],
             };
-            const unordered = [{id: 'child'}, {id: 'parent'}, {id: 'baseline', is_baseline: true}];
-            if (orderNativeStrategyCards(unordered, orderModel).map(n => n.id).join() !== 'baseline,parent,child') {
-              throw new Error('Native report should lay out candidates in recorded inheritance order');
+            const unordered = [{id: 'child'}, {id: 'parent'}, {id: 'baseline', is_baseline: true}, {id: 'sibling'}];
+            const nativeLayout = layoutNativeStrategyCards(unordered, orderModel, [], 300);
+            if (nativeLayout.depth.baseline !== 0 || nativeLayout.depth.parent !== 1
+                || nativeLayout.depth.child !== 2 || nativeLayout.depth.sibling !== 2
+                || nativeLayout.xLeft.sibling === nativeLayout.xLeft.child) {
+              throw new Error('Native report should put branches on a compact row below their observed parent');
+            }
+            const source = {x: 0, y: 0, w: 300, h: 44}, target = {x: 0, y: 64, w: 300, h: 44};
+            const direct = nativeVerticalRoute(source, target, [], 0);
+            if (JSON.stringify(direct) !== '[[150,44],[150,64]]' ||
+                nativeVerticalRoute(source, target, [{x1: 140, x2: 160, y1: 48, y2: 60}], 0) !== null) {
+              throw new Error('Vertical paths should attach to the bottom / top and avoid crossing other cards');
             }
             // Closed empty leaf is foldable; current node N2 is protected
             if (!model.foldableLeaves.has('N_CLOSED') || model.foldableLeaves.has('N2')) {

@@ -205,6 +205,7 @@ function buildUnifiedStrategyModel(oh) {
     candOwnerNode,
     cmpGroups,
     hasCmpGroups,
+    compactNative: Boolean(oh?.tilelang_measurements?.rows?.length && !hasCmpGroups),
     multiCmpGroups,
     candGroupTags,
     candGroupEntries,
@@ -568,6 +569,8 @@ function renderCandidateSubCardHtml(att, model, hl) {
   const row = latest?.rows?.[0];
   const observation = row ? [row.case, row.variant, row.value, row.unit].join(' ') : latest?.run_id;
   const summary = candidate.display_caption || candidate.description || candidate.mechanism_id || '';
+  const showSummary = summary && (!model.compactNative ||
+    (candidate.description && !['冻结基线', '实测源码'].includes(summary)));
   const delivered = (oh.deliveries || []).some(d => d.candidate_id === att.id);
   const isAncestor = Boolean(hl && hl.ancestorCands && hl.ancestorCands.has(att.id));
   const isChild = Boolean(hl && hl.childCands && hl.childCands.has(att.id));
@@ -585,11 +588,11 @@ function renderCandidateSubCardHtml(att, model, hl) {
       <span class="cand-sub-id" title="${esc(att.id)}">${isBest ? '★ ' : ''}${esc(versionLabel)} ${gTags}${promTag}${selTag}${delivered ? ' · 已交付' : ''}${diagTag}${blkTag}</span>
       <span class="status-badge ${stBadgeCls}">${accuracyPassed && st === 'regressed' ? '精度通过 · ' : ''}${esc(benchStatus || stBadgeTxt)}</span>
     </div>
-    ${summary ? `<div class="cand-summary" title="${esc(summary)}">${esc(summary.split('\n')[0])}</div>` : ''}
+    ${showSummary ? `<div class="cand-summary" title="${esc(summary)}">${esc(summary.split('\n')[0])}</div>` : ''}
     ${metrics || !benchStatus ? `<div class="cand-sub-metrics">${metrics || emptyMetricTxt}</div>` : ''}
     ${st === "missing_run" ? `<div class="item-meta">${esc(candidate.producer_run)} 未登记</div>` : ""}
     ${latest ? `<div class="item-meta">未验收测量 · ${esc(observation)}</div>` : ""}
-    <div class="cand-sub-foot"><span>${footLeft}</span>${parentPill}</div>
+    ${model.compactNative ? '' : `<div class="cand-sub-foot"><span>${footLeft}</span>${parentPill}</div>`}
   </div>`;
 }
 
@@ -664,24 +667,50 @@ function computeIntraTrackPlan(sn, model) {
   return { trackCount: trackIntervals.length, edgeTrack, sourceGroups: groups };
 }
 
-function orderNativeStrategyCards(nodes, model) {
+function layoutNativeStrategyCards(nodes, model, strategyEdges, cardWidth) {
   const parents = new Map(nodes.map(node => [node.id, new Set()]));
+  const edges = strategyEdges.slice();
+  for (const edge of strategyEdges) parents.get(edge.target).add(edge.source);
+
+  function wouldCycle(parent, child) {
+    const pending = [parent];
+    const seen = new Set();
+    while (pending.length) {
+      const id = pending.pop();
+      if (id === child) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      pending.push(...parents.get(id));
+    }
+    return false;
+  }
+
+  // Candidate lineage sets layout ranks without creating strategy edges.
   for (const edge of model.codeEdges) {
+    if (edge.type !== 'code_from') continue;
     const parent = model.candOwnerNode.get(edge.source);
     const child = model.candOwnerNode.get(edge.target);
-    if (parent && child && parent !== child) parents.get(child).add(parent);
+    if (!parent || !child || parents.get(child).has(parent) || wouldCycle(parent, child)) continue;
+    parents.get(child).add(parent);
+    edges.push({ source: parent, target: child, kind: 'layout' });
   }
-  const pending = nodes.slice().sort((a, b) => Number(Boolean(b.is_baseline)) - Number(Boolean(a.is_baseline)));
-  const ordered = [];
-  const seen = new Set();
-  while (pending.length) {
-    const next = pending.findIndex(node => [...parents.get(node.id)].every(id => seen.has(id)));
-    if (next < 0) break; // Grouping candidates can introduce a cycle between their strategy cards.
-    const [node] = pending.splice(next, 1);
-    ordered.push(node);
-    seen.add(node.id);
+
+  // A frozen control gets a compact row above the search, with no implied link.
+  const linked = new Set(edges.flatMap(edge => [edge.source, edge.target]));
+  const controls = nodes.filter(node => node.is_baseline && !linked.has(node.id));
+  const controlIds = new Set(controls.map(node => node.id));
+  const exploration = nodes.filter(node => !controlIds.has(node.id));
+  const layout = computeTreeX(exploration, edges, cardWidth);
+  if (controls.length) {
+    const rootX = exploration.filter(node => layout.depth[node.id] === 0).map(node => layout.xLeft[node.id]);
+    const x = rootX.length ? (Math.min(...rootX) + Math.max(...rootX)) / 2 : 0;
+    for (const node of exploration) layout.depth[node.id] += controls.length;
+    controls.forEach((node, layer) => {
+      layout.depth[node.id] = layer;
+      layout.xLeft[node.id] = x;
+    });
   }
-  return ordered.concat(pending);
+  return layout;
 }
 
 function renderUnifiedHarnessDag() {
@@ -693,6 +722,9 @@ function renderUnifiedHarnessDag() {
   if (!oh) return;
 
   const model = buildUnifiedStrategyModel(oh);
+  const { compactNative } = model;
+  const cardWidth = compactNative ? 300 : COMPOUND_W;
+  const layerGap = compactNative ? 20 : TREE_V_GAP;
   const toggle = document.getElementById('fold-leaves');
   if (toggle) {
     toggle.hidden = true;
@@ -731,9 +763,9 @@ function renderUnifiedHarnessDag() {
   }
 
   const hl = computeUnifiedHighlight(model);
-  const treeNodes = !stratEdges.length && oh.tilelang_measurements?.rows?.length
-    ? orderNativeStrategyCards(visibleNodes, model) : visibleNodes;
-  const treeInfo = computeTreeX(treeNodes, stratEdges, COMPOUND_W);
+  const treeInfo = compactNative
+    ? layoutNativeStrategyCards(visibleNodes, model, stratEdges, cardWidth)
+    : computeTreeX(visibleNodes, stratEdges, cardWidth);
   const byLayer = {};
   for (const sn of visibleNodes) {
     const lk = Number(treeInfo.depth[sn.id] || 0);
@@ -764,10 +796,10 @@ function renderUnifiedHarnessDag() {
   const intraTrackPlans = new Map();
   const pos = {};
 
-  nodesLayer.innerHTML = visibleNodes.map(sn => {
+  nodesLayer.innerHTML = layerKeys.flatMap(lk => byLayer[lk]).map(sn => {
     const x = treeInfo.xLeft[sn.id] || 0;
-    const y = (treeInfo.depth[sn.id] || 0) * (NODE_H + TREE_V_GAP);
-    pos[sn.id] = { x, y, w: COMPOUND_W, h: NODE_H };
+    const y = (treeInfo.depth[sn.id] || 0) * (NODE_H + layerGap);
+    pos[sn.id] = { x, y, w: cardWidth, h: NODE_H };
 
     const isSelStrat = !sn.synthetic && isSelected('strategy', sn.id);
     const isDimStrat = Boolean(hl && !hl.strats.has(sn.id));
@@ -840,6 +872,7 @@ function renderUnifiedHarnessDag() {
     const cardCls = [
       'node-card',
       'compound-card',
+      compactNative ? 'compact-native-card' : '',
       sn.is_current ? 'current-strategy' : '',
       isSelStrat ? 'selected-strategy' : '',
       sn.status === 'closed' ? 'closed-strategy' : '',
@@ -848,17 +881,23 @@ function renderUnifiedHarnessDag() {
 
     const stratAttr = sn.synthetic ? '' : `data-strategy-id="${esc(sn.id)}"`;
     const idLabel = sn.synthetic ? '未归属候选' : sn.id;
+    const title = String(sn.display_caption || sn.title || sn.hypothesis || idLabel);
+    const statusHtml = `<span class="status-badge ${statusClass(sn.status || 'open')}">${esc(harnessCandidateStatus(sn.status || 'open'))}</span>`;
+    const header = compactNative
+      ? (sn.is_baseline || (sn.synthetic && cands.length === 1) ? '' :
+        `<div class="node-title" title="${esc(title)} · ${esc(idLabel)}">${esc(title.replace(/^事后归纳 · /, ''))} ${curTag}${warnTag}${sn.status && sn.status !== 'open' ? statusHtml : ''}</div>`)
+      : `<div class="node-head">
+        <span class="node-id" style="color:var(--day-teal, #5eead4)">${esc(idLabel)} ${esc(sn.optimization_category || '')} ${curTag}${warnTag}</span>
+        ${statusHtml}
+      </div>
+      <div class="node-title" title="${esc(sn.hypothesis || idLabel)}">${esc(title)}</div>`;
     const gutterStyle = gutterPad > 0 ? ` style="padding-left:${gutterPad}px"` : '';
     return `<div class="${cardCls}" style="left:${x}px;top:${y}px" ${stratAttr} data-compound-id="${esc(sn.id)}">
-      <div class="node-head">
-        <span class="node-id" style="color:var(--day-teal, #5eead4)">${esc(idLabel)} ${esc(sn.optimization_category || '')} ${curTag}${warnTag}</span>
-        <span class="status-badge ${statusClass(sn.status || 'open')}">${esc(harnessCandidateStatus(sn.status || 'open'))}</span>
-      </div>
-      <div class="node-title" title="${esc(sn.hypothesis || idLabel)}">${esc(sn.display_caption || sn.title || sn.hypothesis || idLabel)}</div>
+      ${header}
       ${mechTag ? `<div class="metric-row" style="margin-bottom:5px">${mechTag}</div>` : ''}
       ${sn.scope ? `<div class="compound-scope" title="${esc(sn.scope)}">范围: ${esc(sn.scope)}</div>` : ''}
       <div class="compound-cands"${gutterStyle}>${candsHtml}</div>
-      ${sn.synthetic ? '' : `<div class="node-foot"><span>${esc(runMeta)}</span><span>待验证知识 ${(sn.hot_ids || []).length} · 已沉淀知识 ${(sn.cooled_keys || []).length}</span></div>`}
+      ${sn.synthetic || compactNative ? '' : `<div class="node-foot"><span>${esc(runMeta)}</span><span>待验证知识 ${(sn.hot_ids || []).length} · 已沉淀知识 ${(sn.cooled_keys || []).length}</span></div>`}
     </div>`;
   }).join('');
 
@@ -870,14 +909,14 @@ function renderUnifiedHarnessDag() {
     cardsById[id] = el;
     if (pos[id]) {
       pos[id].h = el.offsetHeight || NODE_H;
-      pos[id].w = el.offsetWidth || COMPOUND_W;
+      pos[id].w = el.offsetWidth || cardWidth;
     }
   });
 
   let cursorY = 0;
   const layerBands = [];
   for (const lk of layerKeys) {
-    let rowMaxH = NODE_H;
+    let rowMaxH = compactNative ? 0 : NODE_H;
     for (const sn of byLayer[lk]) {
       const p = pos[sn.id];
       p.y = cursorY;
@@ -885,7 +924,7 @@ function renderUnifiedHarnessDag() {
       rowMaxH = Math.max(rowMaxH, p.h);
     }
     layerBands.push({ lk, top: cursorY, bottom: cursorY + rowMaxH });
-    cursorY += rowMaxH + TREE_V_GAP;
+    cursorY += rowMaxH + layerGap;
   }
 
   // Measure sub-cards and fold buttons in canvas-local coordinates (zoom-independent!).
@@ -926,6 +965,23 @@ function estimatePillWidth(text) {
     est += ch.charCodeAt(0) > 127 ? 11 : 6.4;
   }
   return Math.min(184, Math.max(76, Math.round(est)));
+}
+
+function nativeVerticalRoute(source, target, cards, offset) {
+  const startY = source.y + source.h;
+  const endY = target.y;
+  if (endY <= startY) return null;
+  const startX = source.x + source.w / 2 + offset;
+  const endX = target.x + target.w / 2 + offset;
+  const midY = (startY + endY) / 2;
+  const pts = startX === endX ? [[startX, startY], [endX, endY]] :
+    [[startX, startY], [startX, midY], [endX, midY], [endX, endY]];
+  for (let i = 1; i < pts.length; i++) {
+    const [a, b] = [pts[i - 1], pts[i]];
+    if (cards.some(card => Math.max(a[0], b[0]) > card.x1 && Math.min(a[0], b[0]) < card.x2
+        && Math.max(a[1], b[1]) > card.y1 && Math.min(a[1], b[1]) < card.y2)) return null;
+  }
+  return pts;
 }
 
 function renderUnifiedSvgEdges() {
@@ -1229,8 +1285,7 @@ function renderUnifiedSvgEdges() {
     const p2 = pos[dstA.owner] || r2;
     const y1 = r1.y + r1.h / 2;
     const y2 = r2.y + r2.h / 2;
-    const compactNative = !stratEdges.length && ohData()?.tilelang_measurements?.rows?.length;
-    const needLabel = item.isPivot || (item.isCrossBranch && !compactNative);
+    const needLabel = item.isPivot || (item.isCrossBranch && !model.compactNative);
     const pillText = item.edge.type === 'absorbed' ? '吸收优化' : item.isPivot ? '转向 · pivoted_from' : (needLabel ? '代码继承 · code_from' : '');
     const pillW = pillText ? estimatePillWidth(pillText) : 0;
     const pillH = 20;
@@ -1425,6 +1480,22 @@ function renderUnifiedSvgEdges() {
   }
 
   for (const item of crossEdges) {
+    if (model.compactNative && item.edge.type === 'code_from'
+        && model.nodeById.get(item.srcA.owner)?.candidates.length === 1
+        && model.nodeById.get(item.dstA.owner)?.candidates.length === 1) {
+      const source = pos[item.srcA.owner], target = pos[item.dstA.owner];
+      const parallel = stratEdges.some(edge => edge.source === item.srcA.owner && edge.target === item.dstA.owner);
+      const pts = nativeVerticalRoute(source, target, cards, parallel ? 22 : 0);
+      if (pts) {
+        routedItems.push({ ...item, pts, vertical: true });
+        for (let i = 1; i < pts.length; i++) {
+          const [[x1, y1], [x2, y2]] = [pts[i-1], pts[i]];
+          if (x1 === x2) vTracks.push({ x: x1, yLo: y1, yHi: y2, kind: 'cand' });
+          else hTracks.push({ y: y1, xLo: Math.min(x1, x2), xHi: Math.max(x1, x2), kind: 'cand' });
+        }
+        continue;
+      }
+    }
     routedItems.push(evaluateCrossRoute(item));
   }
 
@@ -1446,6 +1517,7 @@ function renderUnifiedSvgEdges() {
   }
 
   routedItems.forEach((it, idx) => {
+    if (it.vertical) return;
     const srcKey = it.sharedOutKey || `out:${idx}`;
     const dstKey = `in:${idx}`;
     const pts = it.pts;
@@ -1574,7 +1646,7 @@ function renderUnifiedSvgEdges() {
     const touchesPrimaryAttempt = Boolean(
       hl && hl.mode === 'attempt' && (e.source === hl.primaryCand || e.target === hl.primaryCand)
     );
-    const showPillText = it.pillText || (touchesPrimaryAttempt ? (e.type === 'absorbed' ? '吸收优化' : it.isPivot ? '转向 · pivoted_from' : '代码继承 · code_from') : '');
+    const showPillText = it.pillText || (touchesPrimaryAttempt && !it.vertical ? (e.type === 'absorbed' ? '吸收优化' : it.isPivot ? '转向 · pivoted_from' : '代码继承 · code_from') : '');
     if (showPillText && !it.intra && !dimmed) {
       const bw = estimatePillWidth(showPillText);
       const bh = 20;
