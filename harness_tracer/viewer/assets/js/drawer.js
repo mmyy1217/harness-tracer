@@ -406,10 +406,10 @@ function renderStrategyDrawer(sn) {
   const sourceLabel = origins[sn.origin] || viewerText('来源未知', 'Unknown source');
   const facts = [
     [viewerText('优化思路', 'Optimization idea'), esc(copy.summary || (sn.is_baseline ? '' : viewerText('未记录', 'Not recorded')))],
+    [viewerText('预期收益', 'Expected benefit'), esc(copy.benefit || sn.expected_effect || sn.plan?.expected)],
     [viewerText('依据', 'Evidence'), copy.basis === copy.summary ? '' : esc(copy.basis)],
     [viewerText('原始假设', 'Recorded hypothesis'), !sn.posthoc && !sn.is_baseline && sn.hypothesis !== copy.summary ? esc(sn.hypothesis) : ''],
     [viewerText('策略来源', 'Strategy origin'), sn.is_baseline ? '' : esc(sourceLabel)],
-    [viewerText('预期改善', 'Expected effect'), esc(sn.expected_effect || sn.plan?.expected)],
     [viewerText('结论', 'Conclusion'), esc(sn.conclusion)],
     [viewerText('范围', 'Scope'), esc(sn.scope)],
     [viewerText('状态原因', 'Status reason'), esc(sn.status_reason)],

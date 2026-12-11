@@ -4,6 +4,28 @@ import sys
 from hashlib import sha256
 from pathlib import Path
 
+import pytest
+
+from harness_tracer.harness.whitebox import STRATEGY_REPORT_SCHEMA, _groups
+
+
+def test_structured_strategy_expects_a_benefit_in_both_languages():
+    cid = "bench-tile"
+    candidates = {cid: {"bench_results": []}}
+    english = dict(title="Larger tile", summary="Increase the K tile.", basis="Source diff.")
+    entry = dict(title="扩大分块", summary="增大 K 分块。", basis="源码差异。", expected_benefit=None,
+                 candidate_ids=[cid], translations={"en": english})
+    report = dict(schema=STRATEGY_REPORT_SCHEMA, strategies=[entry])
+
+    with pytest.raises(ValueError, match=r"en\.expected_benefit is required"):
+        _groups(candidates, report)
+    english["expected_benefit"] = "Reduce input loads."
+    with pytest.raises(ValueError, match="known or unknown in both languages"):
+        _groups(candidates, report)
+    english["expected_benefit"] = None
+    node, = _groups(candidates, report)
+    assert node["expected_benefit"] is None and node["translations"]["en"]["expected_benefit"] is None
+
 
 def test_whitebox_sync_groups_recorded_versions_and_keeps_provenance(tmp_path):
     root = tmp_path / ".tilelang-harness/decode"
@@ -60,17 +82,18 @@ def test_whitebox_sync_groups_recorded_versions_and_keeps_provenance(tmp_path):
     assert next(entry for entry in citations if entry.get("id") == "main/read-one")["citations"][0]["candidate"] == owners[first]
 
     report = root / "tracing/strategy-report.json"
-    report.write_text(json.dumps({"strategies": [
+    report.write_text(json.dumps({"schema": STRATEGY_REPORT_SCHEMA, "strategies": [
         dict(title="调整 K 分块", basis=f"评测 {first} 和 {second} 的源码差异",
-             summary="增大 K 分块以复用输入。", translations={"en": {"title": "Increase the K tile",
-                 "summary": "Use a larger K tile to reuse inputs.", "basis": f"Source diff from {first} and {second}."}},
+             summary="增大 K 分块。", expected_benefit="复用输入，减少重复加载。",
+             translations={"en": {"title": "Increase the K tile", "summary": "Use a larger K tile.",
+                 "expected_benefit": "Reuse inputs to reduce repeated loads.", "basis": f"Source diff from {first} and {second}."}},
              candidate_ids=[owners[first], owners[second]])
     ]}))
     final = sync("--strategy-report", str(report))
     inferred = next(node for node in final["strategy_nodes"] if node["title"] == "事后归纳 · 调整 K 分块")
     assert inferred["candidate_ids"] == [owners[first], owners[second]]
-    assert inferred["summary"] == "增大 K 分块以复用输入。"
-    assert inferred["translations"]["en"]["summary"] == "Use a larger K tile to reuse inputs."
+    assert inferred["summary"] == "增大 K 分块。" and inferred["expected_benefit"] == "复用输入，减少重复加载。"
+    assert inferred["translations"]["en"]["expected_benefit"] == "Reuse inputs to reduce repeated loads."
     assert inferred["posthoc"] is True
     assert inferred["parents"]
     assert inferred["parent_reasons"]

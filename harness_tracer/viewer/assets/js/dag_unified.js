@@ -885,6 +885,7 @@ function renderUnifiedHarnessDag() {
     const title = sn.synthetic ? idLabel : copy.title;
     const showIdea = !sn.synthetic && (!sn.is_baseline || Boolean(copy.summary));
     const idea = showIdea ? copy.summary || viewerText('未记录优化思路', 'Optimization idea unavailable') : '';
+    const benefit = showIdea && copy.benefit ? viewerText(`预期收益 · ${copy.benefit}`, `Expected benefit · ${copy.benefit}`) : '';
     const heading = showIdea
       ? `<button type="button" class="strategy-title-button" title="${esc(title)} · ${esc(idLabel)}">${esc(title)}</button>`
       : esc(title);
@@ -901,6 +902,7 @@ function renderUnifiedHarnessDag() {
     return `<div class="${cardCls}" style="left:${x}px;top:${y}px" ${stratAttr} data-compound-id="${esc(sn.id)}">
       ${header}
       ${showIdea ? `<p class="strategy-explanation" title="${esc(idea)}">${esc(idea)}</p>` : ''}
+      ${benefit ? `<p class="strategy-benefit" title="${esc(benefit)}">${esc(benefit)}</p>` : ''}
       ${mechTag ? `<div class="metric-row" style="margin-bottom:5px">${mechTag}</div>` : ''}
       ${sn.scope ? `<div class="compound-scope" title="${esc(sn.scope)}">范围: ${esc(sn.scope)}</div>` : ''}
       <div class="compound-cands"${gutterStyle}>${candsHtml}</div>

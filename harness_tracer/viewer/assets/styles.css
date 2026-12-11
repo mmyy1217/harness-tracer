@@ -527,11 +527,12 @@
   }
   .strategy-title-button:hover { text-decoration: underline; }
   .strategy-title-button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-  .strategy-explanation {
+  .strategy-explanation, .strategy-benefit {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
     margin: 0 0 6px; overflow: hidden; overflow-wrap: anywhere;
     color: var(--muted); font-size: 11.5px; line-height: 1.35;
   }
+  .strategy-explanation:has(+ .strategy-benefit) { margin-bottom: 2px; }
   .compact-native-card .compound-cands { margin: 0; gap: 4px; }
   .compact-native-card .cand-subcard { padding: 4px 7px; border-left-width: 1px; }
   .compact-native-card .cand-sub-head { margin-bottom: 0; }

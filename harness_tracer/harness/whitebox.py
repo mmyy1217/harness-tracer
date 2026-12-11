@@ -3,6 +3,38 @@ from collections import defaultdict
 from hashlib import sha256
 
 
+STRATEGY_REPORT_SCHEMA = "tilelang-harness/strategy-report@1"
+
+
+def _structured_report(report):
+    if "schema" not in report:
+        return False
+    if report["schema"] != STRATEGY_REPORT_SCHEMA:
+        raise ValueError(f"unsupported strategy report schema: {report['schema']!r}")
+    return True
+
+
+def _benefit(fields, label):
+    value = fields["expected_benefit"]
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label}.expected_benefit must be nonempty text or null")
+    return value.strip()
+
+
+def _check_explanations(zh, en, *, evidence=False):
+    required = ("title", "summary", "basis") if evidence else ("title", "summary")
+    for locale, fields in (("zh-CN", zh), ("en", en)):
+        for key in required:
+            if not isinstance(fields.get(key), str) or not fields[key].strip():
+                raise ValueError(f"strategy explanation {locale}.{key} must be nonempty text")
+        if "expected_benefit" not in fields:
+            raise ValueError(f"strategy explanation {locale}.expected_benefit is required (use null when unknown)")
+    if (zh["expected_benefit"] is None) != (en["expected_benefit"] is None):
+        raise ValueError("strategy expected benefit must be known or unknown in both languages")
+
+
 def _group(title, candidates, *, basis="", baseline=False, origin="unknown"):
     key = sha256("\n".join(sorted(candidates)).encode()).hexdigest()[:16]
     return dict(id=f"N-{key}", title=title, hypothesis=basis or title, candidate_ids=list(candidates),
@@ -23,12 +55,15 @@ def _strategy_translations(translations):
                 if not isinstance(value, str) or not value.strip():
                     raise ValueError(f"strategy translation {locale}.{key} must be nonempty text")
                 localized[key] = value.strip()
+        if "expected_benefit" in fields:
+            localized["expected_benefit"] = _benefit(fields, f"strategy translation {locale}")
         if localized:
             cleaned[locale] = localized
     return cleaned
 
 
 def localize_registered_strategies(nodes, report):
+    structured = _structured_report(report)
     translations = report.get("node_translations")
     if not isinstance(translations, dict):
         raise ValueError("registered strategy report needs a node_translations object")
@@ -36,7 +71,10 @@ def localize_registered_strategies(nodes, report):
     for node_id, copy in translations.items():
         if node_id not in by_id:
             raise ValueError(f"strategy translation references unknown node {node_id}")
-        by_id[node_id]["translations"] = _strategy_translations(copy)
+        localized = _strategy_translations(copy)
+        if structured:
+            _check_explanations(localized.get("zh-CN", {}), localized.get("en", {}))
+        by_id[node_id]["translations"] = localized
 
 
 def _groups(candidates, report):
@@ -45,6 +83,7 @@ def _groups(candidates, report):
     if report is not None:
         if not isinstance(report, dict) or not isinstance(report.get("strategies"), list):
             raise ValueError("strategy report needs a strategies array")
+        structured = _structured_report(report)
         for entry in report["strategies"]:
             if not isinstance(entry, dict):
                 raise ValueError("each inferred strategy must be an object")
@@ -62,12 +101,19 @@ def _groups(candidates, report):
             summary = entry.get("summary", "")
             if not isinstance(summary, str):
                 raise ValueError("strategy summary must be text")
+            translations = _strategy_translations(entry.get("translations", {}))
+            if structured:
+                _check_explanations(entry, translations.get("en", {}), evidence=True)
+                if "zh-CN" in translations:
+                    _check_explanations(translations["zh-CN"], translations["en"], evidence=True)
             recorded = (row["decision"].get("hypothesis") for cid in ids
                         for row in candidates[cid]["bench_results"] if row.get("decision"))
             hypotheses = {text.strip() for text in recorded if isinstance(text, str) and text.strip()}
             group = _group("事后归纳 · " + title.strip(), ids, basis=basis.strip(), origin=origin)
+            if "expected_benefit" in entry:
+                group["expected_benefit"] = _benefit(entry, "strategy")
             group.update(summary=summary.strip() or (next(iter(hypotheses)) if len(hypotheses) == 1 else basis.strip()),
-                         translations=_strategy_translations(entry.get("translations", {})), posthoc=True)
+                         translations=translations, posthoc=True)
             groups.append(group)
             assigned.update(ids)
     for cid, candidate in candidates.items():

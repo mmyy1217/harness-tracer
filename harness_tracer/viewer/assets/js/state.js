@@ -61,10 +61,12 @@ function strategyText(node) {
   }
   const copy = node.translations?.[state.language] || {};
   const title = String(copy.title || viewerText(node.display_caption, '') || node.title || node.display_caption || node.hypothesis || node.id);
+  const benefit = copy.expected_benefit !== undefined ? copy.expected_benefit : node.expected_benefit;
   return {
     title: title.replace(/^(?:事后归纳|探索记录) · /, ''),
     summary: copy.summary || node.summary || node.hypothesis || '',
     basis: copy.basis || (node.posthoc ? node.hypothesis : '') || '',
+    benefit: benefit === null ? viewerText('未记录', 'Not recorded') : benefit,
   };
 }
 
