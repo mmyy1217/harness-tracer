@@ -1,5 +1,5 @@
 function renderHeader() {
-  document.getElementById('tab-materials').style.display = ohData() ? '' : 'none';
+  document.getElementById('tab-materials').style.display = hasMaterials() ? '' : 'none';
   const meta = DAG.meta || {};
   const titleEl = document.getElementById('trace-title');
   const titleTxt = meta.title || meta.trace_id || 'Agent Tracing';
@@ -41,7 +41,11 @@ function renderHeader() {
     if (rs.count > 0) tipLines.push(`已预留设备时段: ${rs.count} 次 (${fmtDur(rs.total_s || 0)}) · 执行请求 ${rs.job_count || 0} 次 (${fmtDur(rs.total_job_s || 0)})`);
     if (recS.count > 0 && Number(recS.total_s || 0) > 0) tipLines.push(`验证执行回执: ${recS.count} 条 (${fmtDur(recS.total_s || 0)})`);
     tipLines.push(covTxt);
-    if (!sm.timed_run_count) countsEl.textContent = `${htl.runs.length} 个任务 · 尚无完整调度计时${openPart}`;
+    if (!sm.timed_run_count) {
+      const observedRuns = htl.runs.filter(run => run.phase_spans?.length).length;
+      countsEl.textContent = observedRuns ? `${observedRuns} 个运行有阶段记录` :
+        `${htl.runs.length} 个任务 · 尚无完整调度计时${openPart}`;
+    }
     countsEl.title = tipLines.join('\n');
   } else {
     countsEl.textContent =
@@ -432,6 +436,10 @@ function closeDrawer() {
 
 function switchView(v) {
   if (v === 'profiling' && harnessTimelineData()) v = 'timeline';
+  if (v === 'materials' && !hasMaterials()) {
+    if (location.hash.startsWith('#materials')) history.replaceState(null, '', location.pathname + location.search);
+    v = 'dag';
+  }
   if (state.view === 'materials' && v !== 'materials' && location.hash.startsWith('#materials')) {
     history.replaceState(null, '', location.pathname + location.search);
   }
@@ -938,7 +946,7 @@ tlViewEl.addEventListener('click', e => {
       const visW = Math.max(120, scroller.clientWidth - TL_SESSION_W);
       anchorScreenX = (curX >= 0 && curX <= visW) ? curX : visW * 0.5;
     }
-    state.tlCompressGaps = !state.tlCompressGaps;
+    state.tlCompressGaps = !state.tlAxis?.compressGaps;
     renderTimeline(anchorMs != null ? { anchorMs, anchorScreenX } : {});
     return;
   }
@@ -974,7 +982,7 @@ tlViewEl.addEventListener('click', e => {
 });
 tlViewEl.addEventListener('dblclick', e => {
   const brk = e.target.closest('.tl-break-head, .tl-break-band');
-  if (brk && state.tlCompressGaps) {
+  if (brk && state.tlAxis?.compressGaps) {
     const midMs = Number(brk.getAttribute('data-tl-break-mid'));
     state.tlCompressGaps = false;
     if (isFinite(midMs)) {
@@ -1088,6 +1096,7 @@ function reconcileSelectionAfterRefresh() {
 }
 
 function renderAll() {
+  if (state.view === 'materials' && !hasMaterials()) switchView('dag');
   if (state.view === 'materials') renderMaterials();
   renderHeader();
   renderDag();

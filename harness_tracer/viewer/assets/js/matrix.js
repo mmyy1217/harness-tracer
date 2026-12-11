@@ -1,9 +1,39 @@
+function candidateVersionLabel(id, oh, run) {
+  if (!id) return run || '未关联候选';
+  if (id.startsWith('freeze-')) return '冻结基线';
+  if (!id.startsWith('bench-')) return id;
+  const results = oh?.candidates?.[id]?.bench_results || [];
+  const originRun = (results.find(row => row.decision) || results[0])?.run || run;
+  if (originRun === 'aa') return 'A/A 对照';
+  if (originRun === 'torch-reference') return 'PyTorch 标杆';
+  return originRun || id;
+}
+
+function recordedBenchStatus(candidate) {
+  const cases = (candidate?.bench_results || []).flatMap(result => Object.values(result.case_results || {}));
+  const measured = cases.some(item => item?.candidate_ms?.length || item?.samples_ms?.length);
+  const failed = cases.some(item => item?.accuracy === false);
+  return measured ? (failed ? '已测 · 有精度失败' : '已测') : failed ? '精度失败' : '';
+}
+
+function reportFieldTable(rows) {
+  return '<div class="report-table-scroll"><table class="report-fields"><tbody>' +
+    rows.filter(([, value]) => value != null && value !== '').map(([label, value]) =>
+      '<tr><th scope="row">'+esc(label)+'</th><td>'+value+'</td></tr>').join('') + '</tbody></table></div>';
+}
+
+function measurementFields(object) {
+  return reportFieldTable(Object.entries(object).map(([key, value]) => [key,
+    value == null || (Array.isArray(value) && !value.length) ? null :
+    esc(typeof value === 'object' ? JSON.stringify(value) : value)]));
+}
+
 function renderMatrix() {
   const el = document.getElementById('matrix-view');
   if (!el) return;
   const oh = ohData();
   const groups = (oh && Array.isArray(oh.comparison_groups)) ? oh.comparison_groups : [];
-  const native = renderTilelangMeasurements(oh?.tilelang_measurements);
+  const native = renderTilelangMeasurements(oh?.tilelang_measurements, oh);
   if (!groups.length) {
     el.innerHTML = native || '<div class="empty-state">暂无带比较契约的候选评测数据。</div>';
     return;
@@ -228,10 +258,10 @@ function renderRooflineEvidence(response, row) {
     '<div>目录上限 · ' + v(point.peak_gflops) + ' GFLOP/s · ' + v(point.memory_bandwidth_gbps) + ' GB/s</div>' +
     '<div>实测上限 · ' + (ceilings ? v(ceilings.peak_gflops) + ' GFLOP/s · ' +
       v(ceilings.memory_bandwidth_gbps) + ' GB/s' : '未提供校准记录') + '</div>' +
-    '<pre>' + esc(JSON.stringify(metadata, null, 2)) + '</pre></details>';
+    measurementFields(metadata) + '</details>';
 }
 
-function renderTilelangMeasurements(data) {
+function renderTilelangMeasurements(data, oh) {
   if (!data?.rows?.length && !data?.rooflines?.length) return '';
   const status = {measured:'已测', not_requested:'未请求', not_measured:'未计时', failed:'失败',
     interrupted:'中断', unknown:'未知', no_measurement_record:'未见测量记录'};
@@ -248,42 +278,61 @@ function renderTilelangMeasurements(data) {
         for (const name of Object.keys(mapping || {})) cases.add(name);
       }
     }
-    const heads = Array.from(cases, name => '<th scope="col">' + esc(name) + '</th>').join('');
-    const lines = rows.map(row => {
+    const heads = Array.from(cases, name => '<th scope="col" class="mx-number">' + esc(name) + '</th>').join('');
+    const time = row => Date.parse(row.recorded_at) || 0;
+    const sortedRows = rows.slice().sort((a, b) =>
+      Number(b.evaluation_kind === 'freeze') - Number(a.evaluation_kind === 'freeze') || time(a) - time(b));
+    const lines = sortedRows.map(row => {
       const values = Array.from(cases, name => {
         const m = row.cases?.[name] || {};
         const state = status[row.case_status?.[name]] || '未知';
         const samples = m.candidate_ms || m.samples_ms;
-        let measurement = '';
+        let median = null;
         if (Array.isArray(samples) && samples.length && samples.every(Number.isFinite)) {
           const sorted = samples.slice().sort((a,b) => a-b);
           const half = Math.floor(sorted.length / 2);
-          const median = sorted.length % 2 ? sorted[half] : sorted[half-1]/2 + sorted[half]/2;
-          measurement = '<div>' + esc(fmtVal(median)) + ' ms</div>';
+          median = sorted.length % 2 ? sorted[half] : sorted[half-1]/2 + sorted[half]/2;
         }
+        const accuracy = m.accuracy === true ? '精度通过' : m.accuracy === false ? '精度失败' : '';
+        const ratio = Number.isFinite(m.ratio) ? esc(fmtVal(m.ratio)) + '×' : '';
         const {roofline, ...metrics} = m;
-        return '<td><strong>' + state + '</strong>' + measurement +
-          (m.failure ? '<div>' + esc(m.failure.reason) + '</div>' : '') + renderRooflineEvidence(roofline, row) +
-          (Object.keys(metrics).length ? '<details><summary>用例指标</summary><pre>' +
-            esc(JSON.stringify(metrics,null,2)) + '</pre></details>' : '') + '</td>';
+        const main = median == null ? state : esc(fmtVal(median)) + ' ms';
+        return '<td class="mx-number"><div class="mx-native-value" title="' + esc(state) + '">' + main + '</div>' +
+          '<div class="mx-native-secondary">' + [ratio, accuracy].filter(Boolean).join(' · ') + '</div>' +
+          (m.failure?.reason ? '<div class="mx-native-secondary">' + esc(m.failure.reason) + '</div>' : '') +
+          (Object.keys(metrics).length || roofline ? '<details class="mx-native-detail"><summary>用例指标</summary>' +
+            measurementFields(metrics) + renderRooflineEvidence(roofline, row) + '</details>' : '') + '</td>';
       }).join('');
       const eligibility = row.complete === false ? '结束状态未知' : row.official_comparison === true ? '正式评测' :
-        row.official_comparison === false ? '非正式评测' : '';
+        row.official_comparison === false ? '诊断评测' : row.evaluation_kind === 'freeze' ? '冻结基线' : '资格未知';
       const detail = {评测:row.evaluation_id, 运行:row.run, 设备:row.device, 环境:row.environment,
         计时方式:row.timing_mode, 对照基线:row.baseline_evaluation_id, 评测错误:row.error, 不可晋升原因:row.ineligible_reasons};
-      return '<tr><th scope="row">' + esc(row.candidate_id || '未关联候选') +
-        (eligibility ? '<div>'+eligibility+'</div>' : '') +
-        (row.run ? '<details><summary>'+esc(row.run)+'</summary><pre>'+esc(JSON.stringify(detail,null,2))+
-          '</pre></details>' : '') + '</th>' + values + '</tr>';
+      const label = candidateVersionLabel(row.candidate_id, oh, row.run);
+      const nodeId = oh?.candidates?.[row.candidate_id]?.search_node_id;
+      const strategy = oh?.strategy_nodes?.find(node => node.id === nodeId)?.title;
+      const version = row.candidate_id && oh?.candidates?.[row.candidate_id]
+        ? '<button type="button" class="mx-version-link" data-jump-attempt="' + esc(row.candidate_id) + '" title="在演进图定位">' + esc(label) + '</button>'
+        : esc(label);
+      const ratios = Array.from(cases, name => row.cases?.[name]?.ratio);
+      const combined = ratios.length && ratios.every(value => Number.isFinite(value) && value > 0)
+        ? esc(fmtVal(Math.exp(ratios.reduce((sum, value) => sum + Math.log(value), 0) / ratios.length))) + '×' : '—';
+      return '<tr class="mx-row"><th scope="row" class="mx-version">' + version +
+        (strategy && strategy !== label ? '<div class="mx-native-secondary">' + esc(strategy) + '</div>' : '') +
+        (row.candidate_id && row.candidate_id !== label ? '<code class="mx-version-id">' + esc(row.candidate_id) + '</code>' : '') +
+        '</th><td>' + esc(row.run || '—') + '<div class="mx-native-secondary">' + eligibility + '</div>' +
+        (row.run ? '<details class="mx-native-detail"><summary>评测详情</summary>' + measurementFields(detail) + '</details>' : '') +
+        '</td><td class="mx-number mx-native-value">' + combined + '</td>' + values + '</tr>';
     }).join('');
-    return '<div class="mx-group"><div class="mx-group-head">逐用例实测 · ' + esc(generation) +
-      '</div><div class="mx-scroll"><table class="mx-table"><thead><tr><th>候选 / 运行</th>'+heads+
+    return '<div class="mx-group"><div class="mx-group-head" title="' + esc(generation) +
+      '"><strong>候选性能对照</strong><span class="mx-native-secondary">延迟中位数 · × 为候选耗时 / 配对基线</span></div>' +
+      '<div class="mx-scroll"><table class="mx-table mx-native"><thead><tr><th scope="col">候选版本</th>' +
+      '<th scope="col">评测运行</th><th scope="col" class="mx-number">几何平均耗时比</th>'+heads+
       '</tr></thead><tbody>'+lines+'</tbody></table></div></div>';
   });
   for (const call of data.rooflines || []) {
     const args = call.arguments || {};
     panels.push('<div class="mx-group"><div class="mx-group-head">' +
-      esc([call.run, args.candidate_id || '未关联候选', args.case || '用例未知'].join(' · ')) +
+      esc([call.run, candidateVersionLabel(args.candidate_id, oh), args.case || '用例未知'].join(' · ')) +
       '</div>' + renderRooflineEvidence(call.response) + '</div>');
   }
   for (const warning of data.warnings || []) panels.push('<div>'+esc(warning)+'</div>');

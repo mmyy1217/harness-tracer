@@ -234,7 +234,7 @@ def test_timeline_nle_playhead_trackpad_zoom_and_clean_styling():
     # 3) Compressed gap bands & heads both carry hover detail tooltips and double-click expand.
     assert "closest('[data-tl-head]')" in html_text
     assert "data-tl-break-mid=" in html_text
-    assert "已折叠无区间记录时段" in html_text
+    assert "活动未知" in html_text and "展开完整时间轴" in html_text
 
 
 def test_viewer_assets_one_pass_substitution_atomic_write_and_js_syntax(tmp_path: Path):
@@ -355,6 +355,7 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
             js_dir.joinpath("state.js").read_text(encoding="utf-8"),
             js_dir.joinpath("layout.js").read_text(encoding="utf-8"),
             js_dir.joinpath("dag_unified.js").read_text(encoding="utf-8"),
+            js_dir.joinpath("matrix.js").read_text(encoding="utf-8"),
             """
             const model = buildUnifiedStrategyModel(DAG.operator_harness);
             // Non-retrospective check: C2 was registered BEFORE C3, so its implied parent in N0 is C1 (NOT C3)!
@@ -369,6 +370,14 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
             const orphanNode = model.nodes.find(n => n.synthetic);
             if (!orphanNode || orphanNode.candidates[0].id !== 'C_ORPHAN') {
               throw new Error('Missing synthetic orphan bucket');
+            }
+            const orderModel = {
+              candOwnerNode: new Map([['bench-first', 'parent'], ['bench-second', 'child']]),
+              codeEdges: [{source: 'bench-first', target: 'bench-second'}],
+            };
+            const unordered = [{id: 'child'}, {id: 'parent'}, {id: 'baseline', is_baseline: true}];
+            if (orderNativeStrategyCards(unordered, orderModel).map(n => n.id).join() !== 'baseline,parent,child') {
+              throw new Error('Native report should lay out candidates in recorded inheritance order');
             }
             // Closed empty leaf is foldable; current node N2 is protected
             if (!model.foldableLeaves.has('N_CLOSED') || model.foldableLeaves.has('N2')) {
@@ -836,12 +845,14 @@ def test_native_operator_harness_drawers_runtime(tmp_path):
         };
         """,
         "function ohData() { return DAG.operator_harness || null; }",
+        "const window = { innerWidth: 1280, addEventListener() {} };",
         js_dir.joinpath("state.js").read_text(encoding="utf-8"),
         js_dir.joinpath("layout.js").read_text(encoding="utf-8"),
         js_dir.joinpath("dag_unified.js").read_text(encoding="utf-8"),
         js_dir.joinpath("case_strategies.js").read_text(encoding="utf-8"),
         js_dir.joinpath("drawer.js").read_text(encoding="utf-8"),
         js_dir.joinpath("matrix.js").read_text(encoding="utf-8"),
+        js_dir.joinpath("materials.js").read_text(encoding="utf-8"),
         js_dir.joinpath("timeline.js").read_text(encoding="utf-8"),
         """
         // 1) Registered Harness candidate C7 uses native 2-tab drawer
@@ -905,7 +916,7 @@ def test_native_operator_harness_drawers_runtime(tmp_path):
         if (!n2Html.includes('UB prefetch hides MTE2 stall') || !n2Html.includes('UB spill &gt; 192KB')) {
           throw new Error('Strategy drawer missing native search-plan@1 fields');
         }
-        if (!n2Html.includes('parent: C1')) {
+        if (!n2Html.includes('沿用版本') || !n2Html.includes('<td>C1</td>')) {
           throw new Error('Strategy drawer missing DAG.edges code_from fallback when oh.candidates is absent: ' + n2Html);
         }
         if (!n2Html.includes('R0007') || !n2Html.includes('R0008')) {

@@ -25,7 +25,11 @@ def _groups(candidates, report):
             if len(set(ids)) != len(ids) or assigned.intersection(ids) or any(
                     cid not in candidates or cid.startswith("freeze-") for cid in ids):
                 raise ValueError("inferred strategy has a missing, baseline or duplicate candidate")
-            groups.append(_group("事后归纳 · " + title.strip(), ids, basis=basis.strip()))
+            origins = {row["decision"].get("origin", "unknown")
+                       for cid in ids for row in candidates[cid]["bench_results"] if row.get("decision")}
+            has_decisions = all(any(row.get("decision") for row in candidates[cid]["bench_results"]) for cid in ids)
+            origin = next(iter(origins)) if len(origins) == 1 and has_decisions else "unknown"
+            groups.append(_group("事后归纳 · " + title.strip(), ids, basis=basis.strip(), origin=origin))
             assigned.update(ids)
     for cid, candidate in candidates.items():
         if cid in assigned:

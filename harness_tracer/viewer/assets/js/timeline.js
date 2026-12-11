@@ -313,6 +313,7 @@ function renderTimelineEngine(el, opts, config) {
   const cornerLabel = config.cornerLabel || `Session (${rows.length})`;
   const rightMetaHtml = config.rightMetaHtml || '';
   const bottomHtml = config.bottomHtml || '';
+  const compressGaps = state.tlCompressGaps ?? Boolean(config.compactGaps);
 
   if (!allSpans.length) {
     state.tlAxis = null;
@@ -356,7 +357,6 @@ function renderTimelineEngine(el, opts, config) {
   const rawSegs = [];
   const activeCounts = new Map();
   let evPtr = 0;
-  let normalTotalSec = 0;
   for (let i = 0; i < boundaries.length - 1; i++) {
     const s = boundaries[i], e = boundaries[i + 1];
     while (evPtr < sweepEvents.length && sweepEvents[evPtr].t <= s) {
@@ -368,18 +368,20 @@ function renderTimelineEngine(el, opts, config) {
     const dtSec = (e - s) / 1000;
     if (dtSec <= 0) continue;
     const active = activeCounts.size > 0;
-    const compressThreshold = 12;
-    const compressed = Boolean(state.tlCompressGaps && !active && dtSec > compressThreshold);
-    let activeLabels = null;
-    if (compressed && active) {
-      activeLabels = [];
-      for (const k of activeCounts.keys()) {
-        activeLabels.push(k);
-        if (activeLabels.length >= 4) break;
-      }
+    const previous = rawSegs[rawSegs.length - 1];
+    if (config.compactGaps && !active && previous && !previous.active) {
+      previous.e = e;
+      previous.dtSec = (e - previous.s) / 1000;
+    } else {
+      rawSegs.push({ s, e, dtSec, active });
     }
-    rawSegs.push({ s, e, dtSec, active, activeLabels, compressed });
-    if (!compressed) normalTotalSec += dtSec;
+  }
+  const observedSec = rawSegs.reduce((sum, sg) => sum + (sg.active ? sg.dtSec : 0), 0);
+  const gapThreshold = config.compactGaps ? 2 : 12;
+  let normalTotalSec = 0;
+  for (const sg of rawSegs) {
+    sg.compressed = compressGaps && !sg.active && sg.dtSec > gapThreshold;
+    if (!sg.compressed) normalTotalSec += sg.dtSec;
   }
 
   const existingScroller = el.querySelector('.tl-scroll');
@@ -390,7 +392,9 @@ function renderTimelineEngine(el, opts, config) {
   const padL = 12;
   const padR = 40;
   const compressedCount = rawSegs.filter(sg => sg.compressed).length;
-  const breakW = Math.min(50, Math.max(28, Math.round(50 * Math.min(1, state.tlZoom))));
+  const minBreakW = config.compactGaps ? 38 : 28;
+  const maxBreakW = config.compactGaps && compressedCount ? Math.max(minBreakW, vpW * 0.4 / compressedCount) : 50;
+  const breakW = Math.min(50, maxBreakW, Math.max(minBreakW, Math.round(50 * Math.min(1, state.tlZoom))));
   const reservedBreakW = compressedCount * breakW;
   const availLinearW = Math.max(60, (vpW - padL - padR) * state.tlZoom - reservedBreakW);
   const pxPerSec = normalTotalSec > 0 ? Math.max(0.001, availLinearW / normalTotalSec) : 12;
@@ -434,7 +438,7 @@ function renderTimelineEngine(el, opts, config) {
     return axisSegs.some(sg => sg.compressed && sg.s >= sMs && sg.e <= eMs);
   }
 
-  state.tlAxis = { minMs, maxMs, totalSpanSec, axisSegs, allSpans, startX, endX, trackW, vpW, pxPerSec, timeToX, xToTime };
+  state.tlAxis = { minMs, maxMs, totalSpanSec, axisSegs, allSpans, startX, endX, trackW, vpW, pxPerSec, timeToX, xToTime, compressGaps };
 
   const tickStepSec = pickNiceTickStep(92 / Math.max(0.001, pxPerSec));
   const tickStepMs = tickStepSec * 1000;
@@ -462,21 +466,18 @@ function renderTimelineEngine(el, opts, config) {
     }
   }
   function breakTipAttrs(sg) {
-    const kindTxt = sg.active ? '已折叠超长连续时段' : '已折叠无区间记录时段';
-    const head = `${kindTxt} · ${fmtDur(sg.dtSec)}`;
+    const head = `活动未知 · ${fmtDur(sg.dtSec)}`;
     const relRange = `+${fmtDur((sg.s - minMs) / 1000)} → +${fmtDur((sg.e - minMs) / 1000)} (${fmtClock(sg.s)} → ${fmtClock(sg.e)})`;
-    const activeTxt = (sg.active && sg.activeLabels && sg.activeLabels.length)
-      ? ' · 运行中: ' + sg.activeLabels.join(', ')
-      : '';
-    const body = `${relRange}${activeTxt} · 双击可展开完整时间轴`;
+    const body = `${relRange} · 双击可展开完整时间轴`;
     const midMs = Math.round((sg.s + sg.e) / 2);
     return `data-tl-head="${esc(head)}" data-tl-body="${esc(body)}" data-tl-break-mid="${midMs}"`;
   }
 
+  const rulerTicks = gridTicks.filter(t => !breakBands.some(sg => t.x < sg.x1 + 6 && t.x + 62 > sg.x0));
   const rulerHtml =
-    gridTicks.map(t => `<div class="tl-tick" style="left:${t.x.toFixed(1)}px">${esc(t.label)}</div>`).join('') +
+    rulerTicks.map(t => `<div class="tl-tick" style="left:${t.x.toFixed(1)}px">${esc(t.label)}</div>`).join('') +
     breakBands.map(sg =>
-      `<div class="tl-break-head" style="left:${sg.x0.toFixed(1)}px;width:${sg.w.toFixed(1)}px" ${breakTipAttrs(sg)}>...</div>`
+      `<div class="tl-break-head" style="left:${sg.x0.toFixed(1)}px;width:${sg.w.toFixed(1)}px" ${breakTipAttrs(sg)}>${esc(fmtDur(sg.dtSec))}</div>`
     ).join('') +
     `<div id="tl-hover-tag" class="tl-hover-tag" style="display:none"></div>` +
     `<div id="tl-playhead-cap" class="tl-playhead-cap" style="display:none"><div class="tl-playhead-head"></div><div class="tl-playhead-stem"></div><div class="tl-playhead-tag"></div></div>`;
@@ -495,15 +496,17 @@ function renderTimelineEngine(el, opts, config) {
     <div class="tl-controls">
       <span id="tl-playhead-status">${renderTimelinePlayheadStatusHtml()}</span>
       ${rightMetaHtml}
-      <span class="pill" title="协调者时间轴总跨度">${esc(fmtClock(minMs))} → ${esc(fmtClock(maxMs))} (${fmtDur((maxMs - minMs) / 1000)})</span>
-      <button type="button" class="${state.tlCompressGaps ? 'active' : ''}" data-tl-compress="1">折叠空白时段</button>
+      ${config.compactGaps ? `<span class="pill" title="在已记录的起止时刻之间，重叠活动只计一次">有记录 ${fmtDur(observedSec)} · 活动未知 ${fmtDur(Math.max(0, (maxMs - minMs) / 1000 - observedSec))}</span>` : ''}
+      <span class="pill" title="原始时间轴跨度">${esc(fmtClock(minMs))} → ${esc(fmtClock(maxMs))} (${fmtDur((maxMs - minMs) / 1000)})</span>
+      <button type="button" class="${compressGaps ? 'active' : ''}" data-tl-compress="1" aria-pressed="${compressGaps}">${compressGaps ? '展开完整时间轴' : '折叠空白时段'}</button>
       <button type="button" data-tl-fit="1" title="重置缩放并适应窗口 (0)">适应视图</button>
     </div>
     <div id="tl-slice-activities" class="tl-slice-activities" aria-label="截面活动" hidden></div>`;
 
   const gridInnerHtml = `
     <div class="tl-ruler-row">
-      <div class="tl-corner"><span>${esc(cornerLabel)}</span><span>${config.wallClock ? '本地时间' : '耗时'}</span></div>
+      <div class="tl-corner"><span>${esc(cornerLabel)}</span><span>${config.wallClock ?
+        (rulerTicks.length ? '本地时间' : esc(fmtClock(minMs))) : '耗时'}</span></div>
       <div class="tl-ruler-track" style="width:${trackW}px">${rulerHtml}</div>
     </div>
     ${rowsHtml}
@@ -1141,9 +1144,10 @@ function renderHarnessTimeline(el, tl, opts) {
     legendItems,
     cornerLabel: sessionGroups.size ? "任务 / 会话活动" : `任务（${runs.length}）`,
     wallClock: true,
-    rightMetaHtml: !runs.length && sessionGroups.size ? esc(recovered.spans.length + " 次工具调用") : covPill,
+    compactGaps: workerClock,
+    rightMetaHtml: workerClock ? '' : !runs.length && sessionGroups.size ? esc(recovered.spans.length + " 次工具调用") : covPill,
     allowUntimedRows: true,
-    bottomHtml: nativeActivityHtml(tl, !workerClock) + renderHarnessTimingSectionHtml(tl),
+    bottomHtml: nativeActivityHtml(tl, !workerClock) + (workerClock ? '' : renderHarnessTimingSectionHtml(tl)),
     emptyHtml: '<div class="empty-state">暂无可绘制的 Run 时间线记录。</div>',
   });
 }
@@ -1174,7 +1178,13 @@ function renderTimeline(opts) {
         ${event.citations.map(c => `<div><button class="oh-chip-btn" data-jump-attempt="${esc(c.candidate)}">${esc(c.candidate)}</button> · ${esc(c.run)} · ${esc(c.hypothesis)} · ${esc(c.contribution)}
         ${c.error ? esc(c.error) : Object.entries(c.cases || {}).map(([name, values]) => `<small>${esc(name)} · ${esc(values[1].toFixed(3))} ms · ${esc(values[2].toFixed(2))}×</small>`).join(' ')}
         </div>`).join('')}</details>`).join('');
-      el.append(panel);
+      const bottom = el.querySelector('.tl-bottom');
+      if (bottom) {
+        bottom.append(panel);
+        bottom.style.display = 'block';
+      } else {
+        el.append(panel);
+      }
     }
     const missing = harnessTl.missing_timeline_runs || [];
     if (missing.length) {

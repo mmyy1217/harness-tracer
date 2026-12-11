@@ -668,7 +668,7 @@
     border-left: 1px solid rgba(148, 163, 184, 0.26);
     border-right: 1px solid rgba(148, 163, 184, 0.26);
     display: flex; align-items: center; justify-content: center;
-    font-size: 11px; font-weight: 700; color: var(--day-ink, #cbd5e1); letter-spacing: 0.08em; cursor: pointer;
+    font-size: 10px; font-weight: 700; color: var(--day-ink, #cbd5e1); font-variant-numeric: tabular-nums; cursor: pointer;
     transition: background-color 0.12s, color 0.12s;
   }
   .tl-break-head:hover { background-color: rgba(59, 130, 246, 0.22); color: var(--day-ink, #f8fafc); }
@@ -910,6 +910,27 @@
     background: var(--day-paper, rgba(15, 23, 42, 0.72)); color: var(--day-ink, #cbd5e1); font-size: 11px; font-weight: 700; white-space: nowrap;
   }
   .mx-table tr.mx-row:hover { background: rgba(59, 130, 246, 0.06); }
+  .mx-native th, .mx-native td { padding: 10px 12px; }
+  .mx-native th[scope="row"] { font-size: 13px; white-space: normal; min-width: 12rem; }
+  .mx-native .mx-number { min-width: 6rem; text-align: right; font-variant-numeric: tabular-nums; }
+  .mx-native-value { color: var(--text-bright); font-weight: 650; }
+  .mx-native-secondary, .mx-version-id { display: block; color: var(--muted); font-size: 11px; }
+  .mx-version-id { font-weight: 400; margin-top: 2px; overflow-wrap: anywhere; }
+  .mx-version-link {
+    padding: 0; border: 0; background: transparent; color: var(--day-blue, #93c5fd);
+    text-align: left; font: inherit; font-weight: 650; cursor: pointer;
+  }
+  .mx-version-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .mx-native-detail { margin-top: 4px; color: var(--muted); font-size: 11px; }
+  .mx-native-detail[open] { min-width: 12rem; text-align: left; }
+  .mx-native-detail summary { cursor: pointer; }
+  .report-table-scroll { overflow-x: auto; }
+  .report-fields { width: 100%; border-collapse: collapse; text-align: left; }
+  .report-fields th, .report-fields td {
+    padding: 6px 9px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top;
+  }
+  .report-fields th { width: 7rem; color: var(--muted); white-space: normal; font-weight: 500; }
+  .report-fields td { color: var(--text); overflow-wrap: anywhere; white-space: pre-line; }
   .mx-cell-stat { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; font-size: 12px; color: var(--text-bright); }
   .mx-cell-jitter { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted); margin-top: 2px; }
   .mx-outs { display: flex; flex-wrap: wrap; gap: 3px; margin-bottom: 4px; }

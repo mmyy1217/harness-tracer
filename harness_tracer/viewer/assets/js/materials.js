@@ -5,6 +5,10 @@ function materialLink(group, path) {
   return '#materials/' + group + (path ? '/' + encodeURIComponent(path) : '');
 }
 
+function hasMaterials() {
+  return (ohData()?.materials || []).some(file => Object.hasOwn(materialGroups, file.group));
+}
+
 function materialDoc(body, item, files) {
   // Only make HTTP(S) and explicitly indexed project references navigable.
   function inline(line) {
@@ -71,7 +75,9 @@ function materialDoc(body, item, files) {
 function renderMaterials() {
   const files = ohData()?.materials || [];
   const [, rawGroup, rawPath] = location.hash.slice(1).split('/');
-  const group = Object.hasOwn(materialGroups, rawGroup) ? rawGroup : 'contract';
+  const groups = Object.entries(materialGroups).filter(([key]) => files.some(file => file.group === key));
+  if (!groups.length) return;
+  const group = groups.some(([key]) => key === rawGroup) ? rawGroup : groups[0][0];
   let path;
   try { path = decodeURIComponent(rawPath || ''); } catch (_) { path = ''; }
   const entries = files.filter(f => f.group === group);
@@ -80,7 +86,7 @@ function renderMaterials() {
   const readerScroll = view.querySelector('article')?.scrollTop || 0;
   const listScroll = view.querySelector('aside')?.scrollTop || 0;
   const sameFile = current && view.dataset.path === current.path;
-  const nav = Object.entries(materialGroups).map(([k,label]) =>
+  const nav = groups.map(([k,label]) =>
     `<a href="${materialLink(k)}" ${group === k ? 'aria-current="page"' : ''}>${esc(label)}</a>`).join('');
   const list = entries.map(f => `<a href="${esc(materialLink(group, f.path))}" ${f === current ? 'aria-current="page"' : ''}>
     <strong>${esc(f.title)}</strong><small>${esc(f.evaluated ? '正式评测起点' : (f.title === f.path.split('/').pop() ? f.path.split('/').slice(-2,-1)[0] : f.path.split('/').pop()))}</small></a>`).join('');

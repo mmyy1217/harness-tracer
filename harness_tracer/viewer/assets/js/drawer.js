@@ -399,13 +399,19 @@ function renderStrategyDrawer(sn) {
       ${plan.drift_status && plan.drift_status !== 'ok' ? `<div class="oh-warn-box">⚠ search-plan@1 漂移（${esc(fmtShortIso(plan.checked_at))}）：${esc(plan.drift_error || '')}</div>` : ''}
     </div>` : '';
   const selReasons = (sn.select_reasons || []).map(sr => `<div class="item-meta">· ${esc(sr.reason)}${sr.at ? ' (' + esc(fmtShortIso(sr.at)) + ')' : ''}</div>`).join('');
+  const sourceLabel = ({independent:'独立提出', derived:'派生策略', referenced:'参考资料', unknown:'来源未知'})[sn.origin] || '来源未知';
+  const facts = [
+    ['策略假设', esc(sn.hypothesis)],
+    ['策略来源', sn.is_baseline ? '' : esc(sourceLabel)],
+    ['预期改善', esc(sn.expected_effect || sn.plan?.expected)],
+    ['结论', esc(sn.conclusion)],
+    ['范围', esc(sn.scope)],
+    ['状态原因', esc(sn.status_reason)],
+  ];
   html += `<div class="section">
-    <div class="section-title"><span>search_node · search-plan@1</span>${(sn.parents || [sn.parent]).filter(Boolean).map(id => `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(id)}">↑ ${esc(id)}</button>`).join(' ')}</div>
+    <div class="section-title"><span>策略详情</span>${(sn.parents || [sn.parent]).filter(Boolean).map(id => `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(id)}">↑ ${esc(id)}</button>`).join(' ')}</div>
+    ${reportFieldTable(facts)}
     <div class="oh-kv-grid">
-      <div class="oh-kv-row"><span class="oh-kv-key">策略假设</span><span class="oh-kv-val">${esc(sn.hypothesis || '-')}</span></div>
-      <div class="oh-kv-row"><span class="oh-kv-key">策略来源</span><span>${esc(({independent:'独立提出',derived:'派生策略',unknown:'来源未知'})[sn.origin] || '来源未知')}</span></div>
-      ${sn.is_baseline ? '' : '<div>预期改善 · ' + esc(sn.expected_effect || sn.plan?.expected || '未提供') + '</div>'}
-      ${sn.conclusion ? `<div>结论 · ${esc(sn.conclusion)}</div>` : ''}
       ${!sn.is_baseline && sn.origin !== 'independent' && !(sn.references || []).length ? '<div class="item-meta">未登记来源引用。</div>' : ''}
       ${(sn.references || []).map(ref => {
         const label = ref.source || ref.card || ref.read_id || '';
@@ -413,8 +419,6 @@ function renderStrategyDrawer(sn) {
           `<a href="${esc(ref.source)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : esc(label);
         return `<div class="item-meta">${esc(ref.kind)} · ${loc} · ${esc(ref.contribution)}${ref.excerpt ? '<blockquote>' + esc(ref.excerpt) + '</blockquote>' : ''}</div>`;
       }).join('')}
-      ${sn.scope ? `<div class="oh-kv-row"><span class="oh-kv-key">scope:</span><span class="oh-kv-val">${esc(sn.scope)}</span></div>` : ''}
-      ${sn.status_reason ? `<div class="oh-kv-row"><span class="oh-kv-key">status_reason:</span><span class="oh-kv-val">${esc(sn.status_reason)}</span></div>` : ''}
     </div>
     ${selReasons ? `<div style="margin-top:6px"><div style="font-size:11px;color:var(--muted);font-weight:600">select:</div>${selReasons}</div>` : ''}
     ${planHtml}
@@ -425,28 +429,19 @@ function renderStrategyDrawer(sn) {
   const candRows = cids.map(cid => {
     const a = attById[cid];
     const ohC = ohCands[cid] || {};
-    if (!a) return `<div class="item-card"><div class="item-title">${esc(cid)}</div></div>`;
-    const prom = DAG.promoted_attempt_id === cid ? '<span class="pill" title="tree.best (promote-candidate)" style="background:rgba(139,92,246,.22);color:var(--day-purple, #c4b5fd);border-color:rgba(139,92,246,.5);font-size:10px;padding:0 5px">⬆ 已晋升</span>' : '';
     const edgeParent = (DAG.edges || []).find(e => e.type === 'code_from' && e.target === cid);
     const parentId = ohC.parent_candidate || (edgeParent ? edgeParent.source : null);
-    const parentPill = parentId
-      ? `<span class="cand-parent-pill">parent: ${esc(parentId)}</span>`
-      : '<span class="cand-parent-pill root">root</span>';
+    const version = candidateVersionLabel(cid, oh);
+    const versionHtml = a ? `<button type="button" class="mx-version-link" data-jump-attempt="${esc(cid)}">${esc(version)}</button>` : esc(version);
     const grpMetrics = renderHarnessCandidateGroupMetricsHtml(cid, oh);
-    const desc = ohC.description || displayTitle(a);
-    return `<div class="item-card" data-jump-attempt="${esc(cid)}" style="cursor:pointer;border-left-color:#3b82f6">
-      <div class="item-top">
-        <span style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;font-weight:700;color:var(--day-blue, #93c5fd)">${esc(cid)} ${parentPill} ${prom}</span>
-        <span class="status-badge ${statusClass(a.status)}">${esc(harnessCandidateStatus(a.status || 'ok'))}</span>
-      </div>
-      <div class="item-title">${esc(desc)}</div>
-      ${grpMetrics}
-      ${a.summary && a.summary !== desc ? `<div class="item-meta">${esc(a.summary)}</div>` : ''}
-    </div>`;
+    const status = DAG.promoted_attempt_id === cid ? '已晋升' : recordedBenchStatus(ohC) || harnessCandidateStatus(a?.status || 'unknown');
+    return `<tr><th scope="row">${versionHtml}${version !== cid ? `<code class="mx-version-id">${esc(cid)}</code>` : ''}</th>
+      <td>${parentId ? esc(candidateVersionLabel(parentId, oh)) : '—'}</td><td>${esc(status)}${grpMetrics}</td></tr>`;
   }).join('');
   html += `<div class="section">
-    <div class="section-title"><span>candidates</span><span>${cids.length}</span></div>
-    ${candRows || '<div style="font-size:12px;color:var(--muted)">该节点尚无已登记 candidate。</div>'}
+    <div class="section-title"><span>候选版本</span><span>${cids.length}</span></div>
+    ${candRows ? '<div class="report-table-scroll"><table class="mx-table"><thead><tr><th scope="col">版本</th><th scope="col">沿用版本</th><th scope="col">评测状态</th></tr></thead><tbody>' +
+      candRows + '</tbody></table></div>' : '<div class="item-meta">尚无候选版本。</div>'}
   </div>`;
 
   // 3. All Runs (`runs`) belonging to this search_node (no invented "独立 Run" split!)
@@ -805,15 +800,17 @@ function renderHarnessCandidateDrawer(att, oh) {
   const candDesc = ohCand.description || ohCand.mechanism_id || legacyWalkthrough || '';
   const descSource = ohCand.description ? 'CANDIDATE.md 说明' : (ohCand.mechanism_id ? '开发任务 · mechanism_id' : '追踪记录');
   const firstDescLine = candDesc ? (candDesc.split('\n').map(s => s.trim()).find(Boolean) || '') : '';
-  const headTitle = firstDescLine || displayTitle(att);
-  document.getElementById('drawer-title').textContent = `${att.id}: ${headTitle}${drawerMetricSuffix(att)}`;
+  const version = candidateVersionLabel(att.id, oh);
+  const headTitle = version !== att.id ? version : firstDescLine || displayTitle(att);
+  document.getElementById('drawer-title').textContent = `${headTitle}${drawerMetricSuffix(att)}`;
   const stEl = document.getElementById('drawer-status');
   if (stEl) {
     const st = att.status || 'running';
-    stEl.textContent = harnessCandidateStatus(st);
+    stEl.textContent = recordedBenchStatus(ohCand) || harnessCandidateStatus(st);
     stEl.className = `status-badge ${statusClass(st)}`;
   }
   const subBits = [
+    att.id,
     searchNodeId ? `search_node: ${searchNodeId}` : null,
     parentCandId ? `parent_candidate: ${parentCandId}` : 'parent_candidate: root',
     producerRunId ? `producer_run: ${producerRunId}` : null,
@@ -842,11 +839,10 @@ function renderHarnessCandidateDrawer(att, oh) {
   if (codeTabEl) codeTabEl.classList.toggle('active', state.drawerTab === 'code');
 
   const body = document.getElementById('drawer-body');
+  const descHtml = candDesc ? '<div class="material-prose">' +
+    materialDoc(candDesc, { path: ohCand.manifest_path || 'CANDIDATE.md' }, oh.materials || []) + '</div>' : '';
   if (state.drawerTab === 'code') {
     const files = cc.files || [];
-    const descHtml = candDesc
-      ? `<div class="code-note-item"><div class="code-note-title">${descSource}</div><div class="code-note-body">${esc(candDesc)}</div></div>`
-      : '';
     const filesHtml = files.length
       ? files.map((f, idx) => {
           const fKey = `${att.id}::${f.path}::${idx}`;
@@ -890,7 +886,7 @@ function renderHarnessCandidateDrawer(att, oh) {
         }).join('')
       : '<div style="color:var(--muted);font-size:12px">该 candidate@2 未记录可展示的源码快照。</div>';
     body.innerHTML = `
-      ${descHtml ? `<div class="section"><div class="section-title"><span>候选优化说明</span></div>${descHtml}</div>` : ''}
+      ${descHtml ? `<div class="section"><div class="section-title"><span>候选优化说明</span><span>${descSource}</span></div>${descHtml}</div>` : ''}
       <div class="section"><div class="section-title"><span>源码与父子差异 (source vs parent_candidate)</span><span>${files.length} 个文件 · +${cc.total_added || 0} / -${cc.total_removed || 0}</span></div>${filesHtml}</div>`;
     return;
   }
@@ -904,15 +900,17 @@ function renderHarnessCandidateDrawer(att, oh) {
   for (const result of (ohCand.bench_results || []).slice().reverse()) {
     if (result.decision) {
       const decision = result.decision;
-      html += `<section class="section"><div class="section-title">候选依据 · ${esc(result.run)}</div>
-        <div>${esc(decision.hypothesis)} · ${esc(decision.origin)}</div>
-        ${(decision.references || []).map(ref => `<div>${esc(ref.card || ref.source || '未匹配读取记录')} · ${esc(ref.contribution)}</div>`).join('')}</section>`;
+      const source = ({independent:'独立提出', derived:'派生策略', referenced:'参考资料'})[decision.origin] || '来源未知';
+      html += `<section class="section"><div class="section-title">候选依据 · ${esc(result.run)}</div>${reportFieldTable([
+        ['优化假设', esc(decision.hypothesis)], ['策略来源', source],
+        ...(decision.references || []).map(ref => [ref.card || ref.source || '未匹配读取记录', esc(ref.contribution)]),
+      ])}</section>`;
     }
     if (result.error) html += `<div class="item-meta">${esc(result.run)} · ${esc(result.error)}</div>`;
     for (const path of result.profiles || []) html += `<div class="item-meta">Profile · <code>${esc(path)}</code></div>`;
     const rows = Object.entries(result.cases).map(([name, [base, measured, speedup]]) =>
       `<tr><th>${esc(name)}</th><td>${base.toFixed(3)}</td><td>${measured.toFixed(3)}</td><td>${speedup.toFixed(2)}×</td><td>${esc(ohCand.assignments?.cases?.[name]?.route || "未知")}</td><td>${esc((result.observed_routes?.[name] || []).join(", ") || "未知")}</td></tr>`).join('');
-    html += `<section class="section"><div class="section-title">配对实测 · ${esc(result.run)}</div><table><thead><tr><th>用例</th><th>基线 ms</th><th>候选 ms</th><th>加速</th><th>声明路径</th><th>精度校验观测路径</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+    if (rows) html += `<section class="section"><div class="section-title">配对实测 · ${esc(result.run)}</div><div class="report-table-scroll"><table class="mx-table"><thead><tr><th>用例</th><th>基线 ms</th><th>候选 ms</th><th>加速</th><th>声明路径</th><th>精度校验观测路径</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
   }
 
   // 1. Candidate manifest (`candidate@2`) + native lineage + promotion (`tree.best`)
@@ -979,7 +977,7 @@ function renderHarnessCandidateDrawer(att, oh) {
       <div class="oh-kv-row"><span class="oh-kv-key">search_node:</span><span class="oh-kv-val">${stratChip}</span></div>
       <div class="oh-kv-row"><span class="oh-kv-key">parent_candidate:</span><span class="oh-kv-val" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${parentChip}${childChips ? `<span style="color:var(--muted);font-size:11px;margin-left:4px">派生:</span> ${childChips}` : ''}</span></div>
       <div class="oh-kv-row"><span class="oh-kv-key">producer_run:</span><span class="oh-kv-val">${prodRunChip}</span></div>
-      ${candDesc ? `<div class="oh-kv-row"><span class="oh-kv-key">说明:</span><span class="oh-kv-val" style="color:var(--text-bright);white-space:pre-wrap">${esc(candDesc)}</span></div>` : ''}
+      ${descHtml}
       ${ohCand.role === 'candidate' && !ohCand.summary ? '<div class="item-meta">改动原因未提供。</div>' : ''}
       ${(ohCand.source_gaps || []).map(gap => '<div class="item-meta">源码记录不完整 · ' + esc(gap) + '</div>').join('')}
       ${sourceRowHtml}

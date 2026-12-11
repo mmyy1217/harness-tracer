@@ -12,7 +12,7 @@ const state = {
   activeSingleRun: {},
   codeFileMode: {},
   drawerForcedInAltView: false,
-  tlCompressGaps: false,
+  tlCompressGaps: null,
   tlZoom: 1,
   tlPlayheadMs: null,
   tlHoverMs: null,

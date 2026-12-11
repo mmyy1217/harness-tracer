@@ -30,10 +30,20 @@ def test_native_matrix_shows_checkpoints_failures_scope_and_roofline(tmp_path):
     assert second["case_status"] == {"left":"failed","right":"not_requested"}
     asset = Path(__file__).resolve().parents[1] / "harness_tracer/viewer/assets/js/matrix.js"
     # Exercise the bundled renderer against the actual sync payload without a browser or device.
-    js = asset.read_text() + "\nconst esc=String, fmtVal=String; console.log(renderTilelangMeasurements(JSON.parse(require('fs').readFileSync(0))))"
-    out = subprocess.run(["node", "-e", js], input=json.dumps(data), text=True, capture_output=True, check=True).stdout
+    js = asset.read_text() + """
+const esc=String, fmtVal=String;
+const report=JSON.parse(require('fs').readFileSync(0));
+const [first, second]=report.tilelang_measurements.rows;
+const id='bench-example';
+first.candidate_id=second.candidate_id=id;
+report.candidates[id]={bench_results:[{run:'lookup'}], search_node_id:'N-example'};
+report.strategy_nodes=[{id:'N-example',title:'FP8 lookup'}];
+console.log(renderTilelangMeasurements(report.tilelang_measurements, report));
+"""
+    out = subprocess.run(["node", "-e", js], input=json.dumps(dag), text=True, capture_output=True, check=True).stdout
     for word in ("已测", "未知", "失败", "未请求", "3.5 ms", "目录上限", "实测上限", "calibration.json", "<polyline", "<circle", "<ellipse", "缺少输入依据 ops", "GFLOP/s · 结束状态未知"):
         assert word in out
+    assert 'data-jump-attempt="bench-example"' in out and '>lookup</button>' in out and "FP8 lookup" in out
 
 
 def test_managed_candidate_without_registered_run_binds_once_by_full_source(tmp_path):

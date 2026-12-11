@@ -44,6 +44,8 @@ def measurement_matrix(project, candidates):
                     continue
                 row = evaluations.setdefault((run, eid), dict(run=run, evaluation_id=eid, cases={},
                                           case_status={}, requested_out=[], complete=False))
+                if isinstance(record.get("timestamp"), str):
+                    row.setdefault("recorded_at", record["timestamp"])
                 if op == "bench_phase_end":
                     name, state = data.get("case"), data.get("status")
                     if (isinstance(name, str) and state in ("failed", "interrupted")

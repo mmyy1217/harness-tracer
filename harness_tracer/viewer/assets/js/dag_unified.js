@@ -537,7 +537,7 @@ function renderCandidateSubCardHtml(att, model, hl) {
   } else {
     const nonTrivial = codeParents.filter(e => e.source !== impliedParent);
     if (nonTrivial.length) {
-      const pTxt = nonTrivial.map(e => e.source).join(', ');
+      const pTxt = nonTrivial.map(e => candidateVersionLabel(e.source, ohData())).join(', ');
       const anyCross = nonTrivial.some(e => {
         const sOwn = model.candOwnerNode.get(e.source);
         return sOwn && myOwner && sOwn !== myOwner && sOwn !== (myNode && myNode.parent);
@@ -561,6 +561,8 @@ function renderCandidateSubCardHtml(att, model, hl) {
   const stBadgeTxt = (isDiagOnly && st === 'passed') ? '通过（诊断）' : harnessCandidateStatus(st);
   const oh = ohData() || {};
   const candidate = (oh.candidates || {})[att.id] || {};
+  const versionLabel = candidateVersionLabel(att.id, oh);
+  const benchStatus = !candEntries.length && recordedBenchStatus(candidate);
   const batches = candidate.unaccepted_measurements || [];
   const latest = batches[batches.length - 1];
   const row = latest?.rows?.[0];
@@ -580,11 +582,11 @@ function renderCandidateSubCardHtml(att, model, hl) {
 
   return `<div class="${subCls}" data-attempt-id="${esc(att.id)}">
     <div class="cand-sub-head">
-      <span class="cand-sub-id">${isBest ? '★ ' : ''}${esc(att.id)} ${gTags}${promTag}${selTag}${delivered ? ' · 已交付' : ''}${diagTag}${blkTag}</span>
-      <span class="status-badge ${stBadgeCls}">${accuracyPassed && st === 'regressed' ? '精度通过 · ' : ''}${esc(stBadgeTxt)}</span>
+      <span class="cand-sub-id" title="${esc(att.id)}">${isBest ? '★ ' : ''}${esc(versionLabel)} ${gTags}${promTag}${selTag}${delivered ? ' · 已交付' : ''}${diagTag}${blkTag}</span>
+      <span class="status-badge ${stBadgeCls}">${accuracyPassed && st === 'regressed' ? '精度通过 · ' : ''}${esc(benchStatus || stBadgeTxt)}</span>
     </div>
     ${summary ? `<div class="cand-summary" title="${esc(summary)}">${esc(summary.split('\n')[0])}</div>` : ''}
-    <div class="cand-sub-metrics">${metrics || emptyMetricTxt}</div>
+    ${metrics || !benchStatus ? `<div class="cand-sub-metrics">${metrics || emptyMetricTxt}</div>` : ''}
     ${st === "missing_run" ? `<div class="item-meta">${esc(candidate.producer_run)} 未登记</div>` : ""}
     ${latest ? `<div class="item-meta">未验收测量 · ${esc(observation)}</div>` : ""}
     <div class="cand-sub-foot"><span>${footLeft}</span>${parentPill}</div>
@@ -662,6 +664,26 @@ function computeIntraTrackPlan(sn, model) {
   return { trackCount: trackIntervals.length, edgeTrack, sourceGroups: groups };
 }
 
+function orderNativeStrategyCards(nodes, model) {
+  const parents = new Map(nodes.map(node => [node.id, new Set()]));
+  for (const edge of model.codeEdges) {
+    const parent = model.candOwnerNode.get(edge.source);
+    const child = model.candOwnerNode.get(edge.target);
+    if (parent && child && parent !== child) parents.get(child).add(parent);
+  }
+  const pending = nodes.slice().sort((a, b) => Number(Boolean(b.is_baseline)) - Number(Boolean(a.is_baseline)));
+  const ordered = [];
+  const seen = new Set();
+  while (pending.length) {
+    const next = pending.findIndex(node => [...parents.get(node.id)].every(id => seen.has(id)));
+    if (next < 0) break; // Grouping candidates can introduce a cycle between their strategy cards.
+    const [node] = pending.splice(next, 1);
+    ordered.push(node);
+    seen.add(node.id);
+  }
+  return ordered.concat(pending);
+}
+
 function renderUnifiedHarnessDag() {
   const nodesLayer = document.getElementById('nodes-layer');
   const edgesSvg = document.getElementById('edges-layer');
@@ -709,7 +731,9 @@ function renderUnifiedHarnessDag() {
   }
 
   const hl = computeUnifiedHighlight(model);
-  const treeInfo = computeTreeX(visibleNodes, stratEdges, COMPOUND_W);
+  const treeNodes = !stratEdges.length && oh.tilelang_measurements?.rows?.length
+    ? orderNativeStrategyCards(visibleNodes, model) : visibleNodes;
+  const treeInfo = computeTreeX(treeNodes, stratEdges, COMPOUND_W);
   const byLayer = {};
   for (const sn of visibleNodes) {
     const lk = Number(treeInfo.depth[sn.id] || 0);
@@ -810,7 +834,9 @@ function renderUnifiedHarnessDag() {
     const runCount = nodeRuns.length || (sn.standalone_run_ids || []).length;
     const closedRuns = nodeRuns.filter(r => r.lifecycle_status === 'closed').length;
     const openRuns = nodeRuns.filter(r => r.lifecycle_status === 'in_flight').length;
-    const runMeta = `Run ${runCount}${closedRuns ? ` (${closedRuns}关)` : ''}${openRuns ? ` (${openRuns} 未收尾)` : ''}`;
+    const benchCount = cands.reduce((sum, cand) => sum + (oh.candidates?.[cand.id]?.bench_results?.length || 0), 0);
+    const runMeta = runCount ? `任务 ${runCount}${closedRuns ? ` · 已收尾 ${closedRuns}` : ''}${openRuns ? ` · 进行中 ${openRuns}` : ''}` :
+      benchCount ? `评测 ${benchCount} 次` : '';
     const cardCls = [
       'node-card',
       'compound-card',
@@ -1203,7 +1229,8 @@ function renderUnifiedSvgEdges() {
     const p2 = pos[dstA.owner] || r2;
     const y1 = r1.y + r1.h / 2;
     const y2 = r2.y + r2.h / 2;
-    const needLabel = item.isPivot || item.isCrossBranch;
+    const compactNative = !stratEdges.length && ohData()?.tilelang_measurements?.rows?.length;
+    const needLabel = item.isPivot || (item.isCrossBranch && !compactNative);
     const pillText = item.edge.type === 'absorbed' ? '吸收优化' : item.isPivot ? '转向 · pivoted_from' : (needLabel ? '代码继承 · code_from' : '');
     const pillW = pillText ? estimatePillWidth(pillText) : 0;
     const pillH = 20;
