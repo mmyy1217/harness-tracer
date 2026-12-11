@@ -8,6 +8,7 @@ from .. import __version__
 from ..graph import build_dag
 from ..harness_sync import sync_harness_project
 from ..store import atomic_write_json, utc_now
+from .tilelang_history import native_project
 from .contracts import _PHASE_NAMES, _verify_ref, parse_harness_markdown
 from .measurements import _rows, COPY_LIMIT
 
@@ -41,6 +42,15 @@ def _discrepancies(tree, dag, project_dir):
     }
     if tree.get("schema") == "tilelang-harness/search@1":
         checks.pop("runs")  # Measurements live in append-only histories.
+    elif project_dir.parent.name == ".tilelang-harness":
+        # Native histories can coexist with the Autopilot ledger. Check its registered
+        # records independently of the additional source identities derived from bench.
+        ledger_runs = tree.get("runs", {})
+        checks["runs"] = (sorted(ledger_runs), sorted(r["run_id"] for r in runs
+            if r["run_id"] in ledger_runs or r.get("lifecycle_status") != "recorded"
+            or not _file(project_dir / "runs" / r["run_id"] / "history.jsonl")))
+        checks["candidates"] = (sorted(tree.get("candidates", {})), sorted(cid for cid, item in candidates.items()
+            if cid in tree.get("candidates", {}) or "source_identity" not in item))
     issues = [dict(field=k, expected=a, actual=b) for k, (a, b) in checks.items() if a != b]
     newest = {}
     for event in events:
@@ -114,14 +124,16 @@ class HarnessPreview:
 
     def config(self):
         manifest = self.project / "project.json"
+        if not manifest.exists() and native_project(self.project):
+            return {"enabled": True}
         if not manifest.exists() and _file(self.tree):
             if json.loads(self.tree.read_bytes()).get("schema") == "tilelang-harness/search@1":
                 return {"enabled": True}
         return json.loads(manifest.read_bytes()).get("tracing") or {}
 
     def inputs(self):
-        paths = {self.tree, self.project / "project.json"}
-        for pattern in ("runs/*/history.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
+        paths = {self.tree, self.project / "project.json", self.project / "captions.zh-CN.json"}
+        for pattern in ("runs/*/history.jsonl", "runs/*/host-events/*.json", "supervision/*/timeline.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
             paths.update(p for p in self.project.glob(pattern) if _file(p))
         return tuple(_stat(p) for p in sorted(paths | self.sources))
 
@@ -135,7 +147,8 @@ class HarnessPreview:
                 or (ws / cfg.get("store_dir", str(self.project / "tracing"))).resolve() != self.store.base_dir.resolve()
                 or json.loads(descriptor.read_bytes()).get("port") != port):
             return {"state": "inactive"}
-        if not _file(self.tree):
+        native = not (self.project / "project.json").exists() and native_project(self.project)
+        if not native and not _file(self.tree):
             return {"state": "missing_tree" if self.store.meta_path.exists() else "awaiting_first_sync"}
         inputs = self.inputs()
         outputs = (self.store.meta_path, self.store.trace_dir / "index.html")
@@ -143,7 +156,7 @@ class HarnessPreview:
         if not force and before == self.signature and time.monotonic() < self.retry_at:
             return self.health
         try:
-            tree_bytes = self.tree.read_bytes()
+            tree_bytes = None if native else self.tree.read_bytes()
             sync_harness_project(self.project, self.store, self.store.trace_id)
             dag = build_dag(self.store)
             view = dag["operator_harness"]
@@ -161,8 +174,8 @@ class HarnessPreview:
                 raw = ws / fields.get("performance_evidence", "")
                 if report.parent in raw.parents:
                     sources.add(raw)
-            issues = _discrepancies(json.loads(tree_bytes), dag, self.project)
-            if self.inputs() != inputs or self.tree.read_bytes() != tree_bytes:
+            issues = [] if native else _discrepancies(json.loads(tree_bytes), dag, self.project)
+            if self.inputs() != inputs or (self.tree.read_bytes() if _file(self.tree) else None) != tree_bytes:
                 return {"state": "updating"}
             self.sources = {p for p in sources if p.is_relative_to(self.project) and p.resolve() == p}
             if issues:

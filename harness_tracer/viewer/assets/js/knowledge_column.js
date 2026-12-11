@@ -9,19 +9,32 @@ function knowledgeCards(oh) {
       card.links.push({kind, id, strategy, reason});
   }
   for (const event of oh.execution_timeline?.knowledge_activity || []) {
-    if (event.kind === 'created')
-      add('created:' + event.card, event.title || event.card, event.body, 'create', event.producer);
+    if (event.kind === 'created') {
+      const body = event.context_conflict ? '来源记录冲突，生成策略和候选尚未确认。\n\n' + (event.body || '') : event.body;
+      add('created:' + event.card, event.title || event.card, body, 'create', event.producer, false, event.reason);
+      if (event.producer_node) add('created:' + event.card, event.title || event.card, event.body, 'create', event.producer_node, true, event.reason);
+    } else if (event.id && event.sha256) {
+      const key = event.backend + ':' + event.card + ':' + event.sha256;
+      const ctx = event.context || {};
+      const readBody = (event.gaps || []).includes('evaluation_link_unverified')
+        ? '评测关联尚未核实。\n\n' + (event.body || '') : event.body;
+      add(key, event.card, readBody, 'read', ctx.candidate_id, false, ctx.reason);
+      if (ctx.search_node_id) add(key, event.card, event.body, 'read', ctx.search_node_id, true, ctx.reason);
+    }
     for (const citation of event.citations || [])
       add(event.backend + ':' + event.card + ':' + event.sha256, event.card, event.body, 'use', citation.node || citation.candidate, Boolean(citation.node), citation.contribution);
   }
   for (const node of oh.strategy_nodes || [])
     for (const ref of node.references || [])
       if (ref.kind === 'knowledge' && ref.source && !ref.read_id) add(ref.source, ref.source.split('/').pop(), ref.contribution, 'use', node.id, true, ref.contribution);
-  for (const item of oh.knowledge?.cooled || [])
+  for (const item of oh.knowledge?.cooled || []) {
     add(item.path + ':' + item.sha256, item.id, item.statement, 'use', item.search_node_id, true, item.reason);
+    if (item.candidate_id) add(item.path + ':' + item.sha256, item.id, item.statement, 'use', item.candidate_id, false, item.reason);
+  }
   for (const item of oh.knowledge?.hot || []) {
     const body = item.revisions?.at(-1)?.statement || '';
     add('hot:' + item.id, item.id, body, 'create');
+    for (const cid of item.evidence_candidate_ids || []) add('hot:' + item.id, item.id, body, 'create', cid);
     for (const node of item.nodes || []) add('hot:' + item.id, item.id, body, 'create', node, true);
   }
   return [...cards.values()];
@@ -37,8 +50,8 @@ function renderKnowledgeColumn() {
     columnSource = oh;
     columnCards = knowledgeCards(oh || {});
     column.innerHTML = '<h2>知识卡片</h2>' + columnCards.map((card, i) =>
-      `<details class="kb-card" data-kb-index="${i}"><summary><small>${[...card.kinds].map(k => k === 'use' ? '引用' : '生成').join(' · ')}</small>${esc(card.title)}</summary>
-      <div class="material-prose kb-prose">${materialDoc(String(card.body || ''), {path:card.key}, oh.materials || [])}</div></details>`).join('');
+      `<details class="kb-card" data-kb-index="${i}"><summary><small>${[...card.kinds].map(k => ({use:'引用', read:'读取', create:'生成'})[k]).join(' · ')}</small>${esc(card.title)}</summary>
+      <div class="material-prose kb-prose">${card.links.filter(l => l.reason).map(l => '<div>' + esc(l.id) + ' · ' + esc(l.reason) + '</div>').join('')}${materialDoc(String(card.body || ''), {path:card.key}, oh.materials || [])}</div></details>`).join('');
   }
   const hasCards = Boolean(columnCards.length);
   const btn = document.getElementById('btn-knowledge');
@@ -102,7 +115,7 @@ function drawKnowledgeLines() {
       const x = bLeft - area.left;
       const y = startY - area.top;
       const mid = (x + ex) / 2;
-      const use = link.kind === 'use';
+      const use = link.kind !== 'create';
       const d = use
         ? `M${ex.toFixed(1)} ${ey.toFixed(1)} C${mid.toFixed(1)} ${ey.toFixed(1)} ${mid.toFixed(1)} ${y.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)}`
         : `M${x.toFixed(1)} ${y.toFixed(1)} C${mid.toFixed(1)} ${y.toFixed(1)} ${mid.toFixed(1)} ${ey.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;

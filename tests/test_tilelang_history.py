@@ -38,7 +38,7 @@ def test_local_phase_projection_preserves_incomplete_failed_and_unaligned_observ
     assert not add_tilelang_bench_phases(project, {"runs": runs}, checked_at="2020-01-01T00:02:00Z")
     phases = runs[0]["phase_spans"]
     assert [(row["status"], row["aligned"], row["duration_s"]) for row in phases] == [
-        ("failed", True, 1), ("end_unknown", True, None), ("completed", False, 1),
+        ("failed", False, 1), ("end_unknown", False, None), ("completed", False, 1),
     ]
     assert {row["source"] for row in phases} == {"tilelang_bench"}
     assert {row["source_path"] for row in phases} == {".tilelang-harness/demo/runs/local/history.jsonl"}
@@ -147,11 +147,19 @@ def test_lightweight_projection_and_live_history(tmp_path):
         candidates[cid] = dict(role="baseline" if i in (0, 3) else "candidate", title=cid,
                                search_node_id=nid, parent_candidate="C1" if i == 2 else None,
                                files=files, case_strategies=route, generation=gen)
+    nodes["N2"].update(parent="N1", parents=["N1", "N0"])
+    candidates["C2"]["parents"] = ["C1", "C0"]
+    dep = blob("sources", b"local dependency")
+    new_path = project / "snapshots" / dep["sha256"][:12] / dep["sha256"]
+    new_path.parent.mkdir(parents=True)
+    (ws / dep["path"]).rename(new_path)
+    candidates["C2"]["source_dependencies"] = {"local.py": dep["sha256"]}
     nodes["N1"]["references"] = [dict(kind="knowledge", read_id="kb/R", contribution="tiling")]
     index.write_text(json.dumps(dict(schema="tilelang-harness/search@1", project_id="demo",
         nodes=nodes, candidates=candidates, generations={g: dict(baseline_candidate_id=c, cases=["small"])
                                                         for g, c in (("first", "C0"), ("second", "C3"))})))
     receipt = dict(id="kb/R", run="kb", project="demo", backend="local", card="card",
+                   context={"search_node_id":"N1", "candidate_id":"C1", "reason":"choose tiles"},
                    sha256=hashlib.sha256(b"body").hexdigest())
     _history(project, "kb", dict(schema="tilelang-harness/history@1", arguments=dict(read="card"),
         response=dict(operation="kb", ok=True, result=dict(receipt=receipt, backend="local", content="body"))))
@@ -180,6 +188,10 @@ def test_lightweight_projection_and_live_history(tmp_path):
     assert view["strategy_nodes"][0]["id"] == "N0"
     n1 = next(node for node in view["strategy_nodes"] if node["id"] == "N1")
     assert n1["references"][0]["card"] == "card"
+    assert next(n for n in view["strategy_nodes"] if n["id"] == "N2")["parents"] == ["N1", "N0"]
+    assert view["candidates"]["C2"]["parents"] == ["C1", "C0"]
+    assert "local.py" in view["candidates"]["C2"]["source"]
+    assert view["execution_timeline"]["knowledge_activity"][0]["context"]["candidate_id"] == "C1"
     timeline = view["execution_timeline"]
     assert timeline["knowledge_activity"][0]["citations"][0]["node"] == "N1"
     assert timeline["runs"][0]["phase_spans"][0]["evaluation_id"] == first_result["evaluation_id"]
@@ -198,3 +210,56 @@ def test_lightweight_projection_and_live_history(tmp_path):
         _history(project, "same", evaluation("C2", "d", **wrong))
         with pytest.raises(ValueError, match="ledger identity"):
             sync_harness_project(project)
+
+
+def test_native_live_view_before_first_case_finishes(tmp_path):
+    from harness_tracer.harness.live import HarnessPreview
+    from harness_tracer.harness_sync import find_harness_managed_trace_conflict
+    from harness_tracer.store import TraceStore
+
+    ws = tmp_path.resolve()
+    project = ws / ".tilelang-harness/demo"
+    begin = _phase("1", phase="environment")
+    begin["response"]["clock_domain"] = "host:local"
+    project.mkdir(parents=True)
+    (project / "spec.json").write_text('{"cases":{"small":{}}}')
+    store = TraceStore(base_dir=project / "tracing", workspace_root=ws, trace_id="harness-demo")
+    binding = find_harness_managed_trace_conflict(store.base_dir, store.trace_id, workspace_root=ws)
+    assert binding["project_dir"] == str(project)
+    follower = HarnessPreview(store, binding)
+    store.trace_dir.mkdir(parents=True, exist_ok=True)
+    (store.trace_dir / "live-preview.json").write_text('{"port": 42}')
+    assert follower.check(42)["state"] == "current"
+    def projected():
+        return json.loads(store.meta_path.read_bytes())["operator_harness"]["execution_timeline"]
+    assert not projected()["runs"]
+    path = _history(project, "first", begin)
+    assert follower.check(42)["state"] == "current"
+    run, = projected()["runs"]
+    assert run["phase_spans"][0]["status"] == "end_unknown"
+    assert run["phase_spans"][0]["clock_domain"] == "host:local"
+
+    end = _phase("1", end="2020-01-01T00:00:11Z", phase="environment")
+    end["response"]["clock_domain"] = "host:local"
+    with path.open("a") as stream:
+        stream.write(json.dumps(end) + "\n")
+    assert follower.check(42)["state"] == "current"
+    assert projected()["runs"][0]["phase_spans"][0]["duration_s"] == 1
+
+    host = path.parent / "host-events/test.json"
+    host.parent.mkdir()
+    host.write_text(json.dumps({"calls": {"id": dict(span_id="id", clock_domain="codex:session",
+        tool="exec_command", started_at="2020-01-01T00:00:10Z", command=["pytest"])},"gaps":[]}))
+    assert follower.check(42)["state"] == "current"
+    evidence = projected()["native_activity"]
+    assert evidence["spans"][0]["command"] == ["pytest"] and not evidence["gaps"]
+
+
+def test_conflicting_card_producer_does_not_create_knowledge_edges(tmp_path):
+    from harness_tracer.harness.tilelang_history import knowledge_activity
+    project = tmp_path / "demo"
+    _history(project, "r", dict(schema="tilelang-harness/history@1",
+        arguments={"distill": {"evaluation_id": "E", "search_node_id": "N1"}},
+        response={"operation": "kb", "ok": True, "result": {"distilled": {"id": "old"}}}))
+    event, = knowledge_activity(project, {"C0": {"search_node_id": "N0", "bench_results": [{"evaluation_id": "E"}]}})
+    assert event["context_conflict"] and event["producer"] is None and event["producer_node"] is None

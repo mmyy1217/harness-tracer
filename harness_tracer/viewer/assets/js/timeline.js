@@ -325,7 +325,7 @@ function renderTimelineEngine(el, opts, config) {
         </div>${bottomHtml ? `<div class="tl-bottom">${bottomHtml}</div>` : ''}</div>`;
       return;
     }
-    el.innerHTML = config.emptyHtml || '<div class="empty-state">暂无计时区间。运行时用 harness-tracer run 包装每个阶段，或用 phase start/end 记录编辑和分析。</div>';
+    el.innerHTML = (config.emptyHtml || '<div class="empty-state">暂无计时区间。运行时用 harness-tracer run 包装每个阶段，或用 phase start/end 记录编辑和分析。</div>') + bottomHtml;
     return;
   }
 
@@ -749,8 +749,60 @@ function renderHarnessTimingSectionHtml(tl) {
     </div>`;
 }
 
+function nativeActivityHtml(tl, separateBench) {
+  const evidence = tl.native_activity || {};
+  const spans = [...(evidence.spans || [])];
+  if (separateBench) {
+    for (const run of tl.runs || []) {
+      for (const span of run.phase_spans || []) {
+        if (span.source === 'tilelang_bench' && !span.aligned) {
+          spans.push({...span, run: run.run_id, activity: observedPhaseLabel(span), case: span.case_id});
+        }
+      }
+    }
+  }
+  const groups = new Map();
+  const labels = {check: '检查', tool: '工具调用', edit: '编辑', review: '审查', environment_command: '环境命令',
+    network_command: '网络命令', network_wait: '网络等待', simulation: '流水仿真', environment: '环境检查'};
+  for (const span of spans) {
+    const group = span.clock_domain || ('来源未记录 · ' + span.run);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(span);
+  }
+  let result = '';
+  for (const [domain, items] of groups) {
+    const starts = items.map(s => Date.parse(s.started_at)).filter(Number.isFinite);
+    const ends = items.map(s => Date.parse(s.ended_at)).filter(Number.isFinite);
+    if (!starts.length && !ends.length) continue;
+    let lo = Infinity, hi = -Infinity;
+    for (const t of [...starts, ...ends]) { lo = Math.min(lo, t); hi = Math.max(hi, t); }
+    const pos = t => (100 * (t - lo) / Math.max(1, hi - lo)).toFixed(3) + '%';
+    const rows = items.sort((a,b) => (a.started_at || a.ended_at || '').localeCompare(b.started_at || b.ended_at || '')).map(s => {
+      const a = Date.parse(s.started_at), b = Date.parse(s.ended_at);
+      const start = Number.isFinite(a) ? a : b;
+      if (!Number.isFinite(start)) return '';
+      const end = Number.isFinite(b) ? Math.max(start, b) : start;
+      const activity = s.activity || s.phase || s.tool || '';
+      const label = [s.run, labels[activity] || activity, s.case, s.command?.join(' ') || s.tool].filter(Boolean).join(' · ');
+      const detail = [Number.isFinite(a) ? fmtClock(a) : '开始时间未知', Number.isFinite(b) ? fmtClock(b) : '结束时间未知'].join(' → ');
+      return '<tr><td>'+esc(label)+'</td><td style="width:45%"><div style="position:relative;height:12px"><i style="position:absolute;background:#487e89;height:100%;min-width:2px;left:'+pos(start)+';width:'+((end-start)*100/Math.max(1,hi-lo)).toFixed(3)+'%"></i></div></td><td>'+esc(detail)+'</td></tr>';
+    }).join('');
+    result += '<details open><summary>活动时间线 · '+esc(domain)+'</summary><table><caption>'+esc(fmtClock(lo))+' → '+esc(fmtClock(hi))+'</caption><tbody>'+rows+'</tbody></table></details>';
+  }
+  const gaps = evidence.gaps || [];
+  if (gaps.length) result += '<details><summary>采集缺口（'+gaps.length+'）</summary>'+gaps.map(g =>
+    '<div>'+esc([g.run || g.source, g.message].filter(Boolean).join(' · '))+'</div>').join('')+'</details>';
+  return result;
+}
+
 function renderHarnessTimeline(el, tl, opts) {
   const runs = tl.runs || [];
+  // History-only runs have worker timestamps but no coordinator clock. Use
+  // their reported wall times for the shared ruler in this mode only.
+  const domains = new Set(runs.flatMap(r => (r.phase_spans || []).filter(s => s.source === 'tilelang_bench')
+    .map(s => s.clock_domain || ('unknown:' + r.run_id))));
+  const workerClock = domains.size <= 1 && runs.length > 0 && runs.every(run => run.lifecycle_status === 'recorded'
+    && !run.admitted_at && !run.ended_at) && !tl.session_evidence?.spans?.length;
   const summary = tl.summary || {};
   const refEndMs = tl.reference_end_at ? Date.parse(tl.reference_end_at) : NaN;
   const allSpans = [];
@@ -884,7 +936,7 @@ function renderHarnessTimeline(el, tl, opts) {
       allSpans.push(entry);
     }
     for (const span of run.phase_spans || []) {
-      if (!span.aligned) continue;
+      if (!span.aligned && !(workerClock && span.source === 'tilelang_bench')) continue;
       const nativeBench = span.source === 'tilelang_bench';
       const open = nativeBench && span.status === 'end_unknown';
       const startMs = Date.parse(span.started_at), endMs = open ? startMs : Date.parse(span.ended_at);
@@ -924,8 +976,12 @@ function renderHarnessTimeline(el, tl, opts) {
     return { run, bars };
   });
 
+  if (workerClock) {
+    const firstTime = row => row.bars.reduce((min, bar) => Math.min(min, bar.startMs), Infinity);
+    rowModels.sort((a,b) => firstTime(a) - firstTime(b));
+  }
   const legendItems = [];
-  legendItems.push('<span class="tl-legend-item">任务调度窗</span>');
+  legendItems.push(workerClock ? '<span class="tl-legend-item">实测时间 →（按运行主机记录）</span>' : '<span class="tl-legend-item">任务调度窗</span>');
   if (hasReservations) legendItems.push('<span class="tl-legend-item"><i class="tl-dot" style="background:#f59e0b"></i>资源预留</span>');
   for (const [label, color] of usedOutcomes) {
     legendItems.push(`<span class="tl-legend-item"><i class="tl-dot" style="background:${color}"></i>执行请求 · ${esc(label)}</span>`);
@@ -1087,7 +1143,7 @@ function renderHarnessTimeline(el, tl, opts) {
     wallClock: true,
     rightMetaHtml: !runs.length && sessionGroups.size ? esc(recovered.spans.length + " 次工具调用") : covPill,
     allowUntimedRows: true,
-    bottomHtml: renderHarnessTimingSectionHtml(tl),
+    bottomHtml: nativeActivityHtml(tl, !workerClock) + renderHarnessTimingSectionHtml(tl),
     emptyHtml: '<div class="empty-state">暂无可绘制的 Run 时间线记录。</div>',
   });
 }
@@ -1118,7 +1174,7 @@ function renderTimeline(opts) {
         ${event.citations.map(c => `<div><button class="oh-chip-btn" data-jump-attempt="${esc(c.candidate)}">${esc(c.candidate)}</button> · ${esc(c.run)} · ${esc(c.hypothesis)} · ${esc(c.contribution)}
         ${c.error ? esc(c.error) : Object.entries(c.cases || {}).map(([name, values]) => `<small>${esc(name)} · ${esc(values[1].toFixed(3))} ms · ${esc(values[2].toFixed(2))}×</small>`).join(' ')}
         </div>`).join('')}</details>`).join('');
-      el.prepend(panel);
+      el.append(panel);
     }
     const missing = harnessTl.missing_timeline_runs || [];
     if (missing.length) {

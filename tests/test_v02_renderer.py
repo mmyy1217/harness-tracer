@@ -399,7 +399,7 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
             if (!htmlC1.includes('首版')) throw new Error('C1 should display root pill');
             if (htmlC2.includes('改自')) throw new Error('Ordinary C2 should hide redundant parent pill');
             if (!htmlC4.includes('↳ 改自 C1')) throw new Error('Cross-branch C4 should display explicit parent pill');
-            if (!htmlC4.includes('⬆ promoted')) throw new Error('Promoted C4 should display promotion pill');
+            if (!htmlC4.includes('⬆ 已晋升')) throw new Error('Promoted C4 should display promotion pill');
 
             // Verify job outcome factual copy: guard_exited_no_worker defaults to `执行前退出，任务未启动`,
             // and only reports `设备被占用，本次未启动` when structured conflict evidence exists.

@@ -400,11 +400,19 @@ function renderStrategyDrawer(sn) {
     </div>` : '';
   const selReasons = (sn.select_reasons || []).map(sr => `<div class="item-meta">· ${esc(sr.reason)}${sr.at ? ' (' + esc(fmtShortIso(sr.at)) + ')' : ''}</div>`).join('');
   html += `<div class="section">
-    <div class="section-title"><span>search_node · search-plan@1</span>${sn.parent ? `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(sn.parent)}">↑ parent ${esc(sn.parent)}</button>` : ''}</div>
+    <div class="section-title"><span>search_node · search-plan@1</span>${(sn.parents || [sn.parent]).filter(Boolean).map(id => `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(id)}">↑ ${esc(id)}</button>`).join(' ')}</div>
     <div class="oh-kv-grid">
       <div class="oh-kv-row"><span class="oh-kv-key">策略假设</span><span class="oh-kv-val">${esc(sn.hypothesis || '-')}</span></div>
       <div class="oh-kv-row"><span class="oh-kv-key">策略来源</span><span>${esc(({independent:'独立提出',derived:'派生策略',unknown:'来源未知'})[sn.origin] || '来源未知')}</span></div>
-      ${(sn.references || []).map(ref => `<div class="item-meta">${esc(ref.kind)} · ${esc(ref.card || ref.source || ref.read_id)} · ${esc(ref.contribution)}</div>`).join('')}
+      ${sn.is_baseline ? '' : '<div>预期改善 · ' + esc(sn.expected_effect || sn.plan?.expected || '未提供') + '</div>'}
+      ${sn.conclusion ? `<div>结论 · ${esc(sn.conclusion)}</div>` : ''}
+      ${!sn.is_baseline && sn.origin !== 'independent' && !(sn.references || []).length ? '<div class="item-meta">未登记来源引用。</div>' : ''}
+      ${(sn.references || []).map(ref => {
+        const label = ref.source || ref.card || ref.read_id || '';
+        const loc = /^https?:\/\//i.test(String(ref.source || '')) ?
+          `<a href="${esc(ref.source)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : esc(label);
+        return `<div class="item-meta">${esc(ref.kind)} · ${loc} · ${esc(ref.contribution)}${ref.excerpt ? '<blockquote>' + esc(ref.excerpt) + '</blockquote>' : ''}</div>`;
+      }).join('')}
       ${sn.scope ? `<div class="oh-kv-row"><span class="oh-kv-key">scope:</span><span class="oh-kv-val">${esc(sn.scope)}</span></div>` : ''}
       ${sn.status_reason ? `<div class="oh-kv-row"><span class="oh-kv-key">status_reason:</span><span class="oh-kv-val">${esc(sn.status_reason)}</span></div>` : ''}
     </div>
@@ -418,7 +426,7 @@ function renderStrategyDrawer(sn) {
     const a = attById[cid];
     const ohC = ohCands[cid] || {};
     if (!a) return `<div class="item-card"><div class="item-title">${esc(cid)}</div></div>`;
-    const prom = DAG.promoted_attempt_id === cid ? '<span class="pill" title="tree.best (promote-candidate)" style="background:rgba(139,92,246,.22);color:var(--day-purple, #c4b5fd);border-color:rgba(139,92,246,.5);font-size:10px;padding:0 5px">⬆ promoted</span>' : '';
+    const prom = DAG.promoted_attempt_id === cid ? '<span class="pill" title="tree.best (promote-candidate)" style="background:rgba(139,92,246,.22);color:var(--day-purple, #c4b5fd);border-color:rgba(139,92,246,.5);font-size:10px;padding:0 5px">⬆ 已晋升</span>' : '';
     const edgeParent = (DAG.edges || []).find(e => e.type === 'code_from' && e.target === cid);
     const parentId = ohC.parent_candidate || (edgeParent ? edgeParent.source : null);
     const parentPill = parentId
@@ -935,9 +943,10 @@ function renderHarnessCandidateDrawer(att, oh) {
   const stratChip = searchNodeId
     ? `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(searchNodeId)}">${esc(searchNodeId)}${parentStrat && parentStrat.mechanism_id ? ' · ' + esc(parentStrat.mechanism_id) : ''} →</button>`
     : '<span style="color:var(--muted)">-</span>';
-  const parentChip = parentCandId
-    ? `<button type="button" class="oh-chip-btn" data-jump-attempt="${esc(parentCandId)}">← ${esc(parentCandId)}</button>`
-    : '<span class="pill" style="font-size:10.5px">root (无父候选)</span>';
+  const parents = ohCand.parents || (parentCandId ? [parentCandId] : []);
+  const parentChip = parents.length ? parents.map(cid =>
+    `<button type="button" class="oh-chip-btn" data-jump-attempt="${esc(cid)}">← ${esc(cid)}</button>`).join(' ')
+    : '<span class="pill">无已登记父候选</span>';
   const prodRunChip = producerRunId
     ? (allTlRuns.some(r => r.run_id === producerRunId)
       ? `<button type="button" class="oh-chip-btn" data-jump-run="${esc(producerRunId)}">${esc(producerRunId)} →</button>`
@@ -954,7 +963,7 @@ function renderHarnessCandidateDrawer(att, oh) {
     : '';
   const promBox = promInfo
     ? `<div class="oh-kb-card cooled" style="margin-top:8px;margin-bottom:0">
-        <div style="font-weight:700;color:var(--day-purple, #c4b5fd);font-size:11.5px;margin-bottom:3px">⬆ promoted · tree.best</div>
+        <div style="font-weight:700;color:var(--day-purple, #c4b5fd);font-size:11.5px;margin-bottom:3px">⬆ 已晋升 · tree.best</div>
         <div style="font-size:12px;color:var(--text-bright);line-height:1.48">${esc(promInfo.reason || 'tree.best (promote-candidate)')}</div>
         ${promInfo.run_id ? `<div class="item-meta">run: ${allTlRuns.some(r => r.run_id === promInfo.run_id) ? `<button type="button" class="oh-chip-btn" data-jump-run="${esc(promInfo.run_id)}">${esc(promInfo.run_id)} →</button>` : `<code>${esc(promInfo.run_id)}</code>`}</div>` : ''}
       </div>`
@@ -971,6 +980,8 @@ function renderHarnessCandidateDrawer(att, oh) {
       <div class="oh-kv-row"><span class="oh-kv-key">parent_candidate:</span><span class="oh-kv-val" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${parentChip}${childChips ? `<span style="color:var(--muted);font-size:11px;margin-left:4px">派生:</span> ${childChips}` : ''}</span></div>
       <div class="oh-kv-row"><span class="oh-kv-key">producer_run:</span><span class="oh-kv-val">${prodRunChip}</span></div>
       ${candDesc ? `<div class="oh-kv-row"><span class="oh-kv-key">说明:</span><span class="oh-kv-val" style="color:var(--text-bright);white-space:pre-wrap">${esc(candDesc)}</span></div>` : ''}
+      ${ohCand.role === 'candidate' && !ohCand.summary ? '<div class="item-meta">改动原因未提供。</div>' : ''}
+      ${(ohCand.source_gaps || []).map(gap => '<div class="item-meta">源码记录不完整 · ' + esc(gap) + '</div>').join('')}
       ${sourceRowHtml}
       ${expandedMembersRowHtml}
     </div>

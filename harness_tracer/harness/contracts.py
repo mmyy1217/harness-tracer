@@ -236,6 +236,17 @@ def _logical_code_path(rel_path: str, project_id: str) -> str:
     return m.group(1) if m else norm
 
 
+def snapshot_blob(project_dir, digest):
+    """Resolve both TileLang snapshot layouts and verify content before display."""
+    _require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "invalid source digest")
+    for blob in (project_dir / "snapshots" / digest[:12] / digest, project_dir / "sources" / digest):
+        _require(blob.resolve() == blob, "unsafe source snapshot path")
+        if blob.is_file():
+            _require(sha256_file(blob) == digest, f"sha256 mismatch for source snapshot {digest}")
+            return blob
+    return None
+
+
 def _resolve_source_entry(workspace_root: Path, project_dir: Path, entry: Any, label: str,
                           warnings_out: Optional[List[Dict[str, Any]]]) -> Optional[Path]:
     _require(isinstance(entry, dict) and isinstance(entry.get("path"), str)
@@ -243,6 +254,9 @@ def _resolve_source_entry(workspace_root: Path, project_dir: Path, entry: Any, l
              f"invalid {label} index entry")
     name, digest = entry["path"], entry["sha256"]
     live = _safe_local_path(workspace_root, project_dir, name)
+    blob = snapshot_blob(project_dir, digest)
+    if blob:
+        return blob
     directory = project_dir / "snapshots" / digest
     _require(directory.resolve() == directory, f"unsafe snapshot directory for {label}")
     if directory.is_dir():
@@ -285,6 +299,8 @@ def _extract_source_files(
     resolved = _safe_local_path(workspace_root, project_dir, rel)
     raw_path = workspace_root / Path(rel)
     _require(not raw_path.is_symlink(), f"{label} must not be a symlink: {rel}")
+    if expected_sha256 and re.fullmatch("[0-9a-f]{64}", expected_sha256):
+        resolved = snapshot_blob(project_dir, expected_sha256) or resolved
     _require(resolved.is_file(), f"missing {label}: {rel}")
 
     exp = (expected_sha256 or "").strip()
@@ -294,7 +310,7 @@ def _extract_source_files(
     elif require_sha256:
         raise HarnessContractError(f"missing source_sha256 for {label} ({rel})")
 
-    if resolved.suffix == ".json":
+    if Path(rel).suffix == ".json":
         try:
             idx = json.loads(resolved.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
@@ -307,8 +323,15 @@ def _extract_source_files(
                 physical = _resolve_source_entry(workspace_root, project_dir, entry, label, warnings_out)
                 if physical is not None:
                     out[entry["path"]] = str(physical.relative_to(workspace_root))
+            if "restore_paths" in idx:
+                restore = idx["restore_paths"]
+                _require(isinstance(restore, dict) and set(restore.values()) == {item["path"] for item in files},
+                         f"invalid restore paths for {label}")
+                for logical in restore:
+                    _safe_local_path(workspace_root, project_dir, logical)
+                return {logical: out[stored] for logical, stored in restore.items() if stored in out}
             return out
-    return {rel: rel}
+    return {rel: str(resolved.relative_to(workspace_root))}
 
 
 def _parse_iso_instant(ts_str: str, label: str) -> float:

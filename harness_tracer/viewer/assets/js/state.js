@@ -251,7 +251,7 @@ function timingStatusLabel(st) {
 function harnessTimelineData() {
   const oh = (typeof ohData === 'function') ? ohData() : (DAG && DAG.operator_harness);
   const tl = oh && oh.execution_timeline;
-  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.session_evidence?.spans?.length)) {
+  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.native_activity?.spans?.length || tl.session_evidence?.spans?.length)) {
     return tl;
   }
   return null;
@@ -411,5 +411,6 @@ function harnessCandidateStatus(status) {
   if (status === 'missing_run') return '缺少评测记录';
   if (status === 'awaiting_validation') return '已登记 · 待验收';
   if (status === 'producer_finished') return '本轮已结束';
-  return status === 'regressed' ? '性能未达标' : status;
+  return ({open:'进行中', closed:'已结束', parked:'已搁置', passed:'已通过', failed:'失败',
+    pending:'待处理', registered:'已登记', regressed:'性能未达标', promoted:'已晋升'})[status] || status;
 }

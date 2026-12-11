@@ -42,6 +42,7 @@ from .harness.contracts import (
     HarnessContractError,
     _check_contract_version,
     _check_doc_identity,
+    _resolve_source_entry,
     _comparison_digest,
     _detect_primary_metric_and_backend,
     _extract_prose_summary,
@@ -70,8 +71,11 @@ from .harness.measurements import collect_measurements
 from .harness import lightweight
 from .harness.materials import collect_materials
 from .harness.strategies import case_assignments, reviewed_origins, strategy_labels
+from .harness.performance import measurement_matrix
 from .harness.projections import build_comparison_groups
-from .harness.tilelang_history import add_tilelang_bench_phases, collect_native_runs, knowledge_activity
+from .harness.native_activity import native_activity
+from .harness.tilelang_history import add_tilelang_bench_phases, collect_native_runs, knowledge_activity, native_project
+from .harness.whitebox import project_strategy_report
 from .harness.timeline import extract_harness_timeline
 from .renderer import VIEWER_ASSETS_SIG, render_html, write_html_atomic
 from .store import TraceStore, atomic_write_json, sha256_file, utc_now
@@ -139,6 +143,9 @@ def find_harness_managed_trace_conflict(
     if (resolved_base.name == "tracing" and project.parent.name == ".tilelang-harness"
             and target_tid == f"harness-{project.name}" and not (project / "project.json").exists()):
         index = project / "search/tree.json"
+        if native_project(project):
+            return dict(project_id=project.name, project_dir=str(project),
+                        store_dir=str(resolved_base), trace_id=target_tid)
         if index.resolve() == index and index.is_file():
             record = _read_json(index, "search/tree.json")
             if record.get("schema") == lightweight.SCHEMA and record.get("project_id") == project.name:
@@ -312,10 +319,21 @@ def sync_harness_project(
     store: Optional[TraceStore] = None,
     trace_id: Optional[str] = None,
     render: bool = True,
+    *,
+    whitebox: bool = False,
+    strategy_report: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Idempotently sync an Operator Harness project into a trace store and render its viewer."""
     resolved_project_dir, workspace_root = _resolve_workspace_root(project_dir)
-    eff_trace_id = trace_id or f"harness-{resolved_project_dir.name}"
+    if whitebox and not native_project(resolved_project_dir):
+        raise ValueError("white-box replay requires native histories without a registered strategy tree")
+    if strategy_report is not None and not whitebox:
+        raise ValueError("strategy report requires white-box replay")
+    posthoc = _read_json(strategy_report, "strategy report") if strategy_report is not None else None
+    if strategy_report is not None and not isinstance(posthoc, dict):
+        raise ValueError("strategy report must be a JSON object")
+    suffix = "-whitebox" if whitebox else ""
+    eff_trace_id = trace_id or f"harness-{resolved_project_dir.name}{suffix}"
     if store is None:
         output_dir = (resolved_project_dir / "tracing" if resolved_project_dir.parent.name == ".tilelang-harness"
                       else workspace_root / ".agent-tracing")
@@ -337,6 +355,8 @@ def sync_harness_project(
             trace_store=trace_store,
             eff_trace_id=eff_trace_id,
             render=render,
+            whitebox=whitebox,
+            strategy_report=posthoc,
         )
 
 
@@ -346,6 +366,8 @@ def _sync_harness_project_locked(
     trace_store: TraceStore,
     eff_trace_id: str,
     render: bool = True,
+    whitebox: bool = False,
+    strategy_report: Optional[dict] = None,
 ) -> Dict[str, Any]:
     # Capture the inputs before reading them. An edit during projection must stay visible as lag.
     report_versions = {}
@@ -356,8 +378,7 @@ def _sync_harness_project_locked(
                 report_versions[path.relative_to(resolved_project_dir).as_posix()] = [stat.st_size, stat.st_mtime_ns]
     tree_path = resolved_project_dir / "search" / "tree.json"
     project_path = resolved_project_dir / "project.json"
-    native = (resolved_project_dir.parent.name == ".tilelang-harness" and not tree_path.exists()
-              and any((resolved_project_dir / "runs").glob("*/history.jsonl")))
+    native = native_project(resolved_project_dir)
     tree = None if native else _read_json(tree_path, "search/tree.json")
     light = isinstance(tree, dict) and tree.get("schema") == lightweight.SCHEMA
     project_meta = (dict(schema=SUPPORTED_PROJECT_SCHEMA, id=resolved_project_dir.name)
@@ -605,9 +626,20 @@ def _sync_harness_project_locked(
             manifest_path = _verify_ref(workspace_root, resolved_project_dir, manifest_ref, f"candidate {cand_id}")
             cand_manifest_sha[cand_id] = str(manifest_ref["sha256"])
             verified_cand_evidence_paths[_norm_ws_rel(manifest_ref["path"])] = cand_id
-            cand_fields, cand_body = parse_harness_markdown(manifest_path.read_text(encoding="utf-8"))
+            manifest_text = manifest_path.read_text(encoding="utf-8")
+            cand_fields, cand_body = parse_harness_markdown(manifest_text)
             is_legacy_cand = cand_id in legacy_authorized_cands
-            _check_contract_version(cand_fields, "operator-harness/candidate", 2, is_legacy_cand, f"candidate {cand_id}")
+            # TileLang Autopilot writes bounded, identity-bearing manifests without a version field.
+            unversioned_tilelang = (
+                resolved_project_dir.parent.name == ".tilelang-harness"
+                and tree_schema == "operator-harness/search@1"
+                and "contract" not in cand_fields
+                and cand_fields.get("search_node_id") == cinfo.get("search_node_id")
+                and bool(cand_fields.get("source_sha256"))
+                and "<!-- harness-metadata -->" in manifest_text
+            )
+            if not unversioned_tilelang:
+                _check_contract_version(cand_fields, "operator-harness/candidate", 2, is_legacy_cand, f"candidate {cand_id}")
             _check_doc_identity(cand_fields, project_id, None, is_legacy_cand, f"candidate {cand_id}")
             _require(
                 cand_fields.get("candidate_id") == cand_id,
@@ -647,14 +679,17 @@ def _sync_harness_project_locked(
                 existing_ids.add(cand_ev_id)
 
             parent_cand = cinfo.get("parent_candidate")
-            if isinstance(parent_cand, str) and parent_cand in candidates:
-                edge_ev_id = f"oh:edge:code:{parent_cand}->{cand_id}"
+            for source_cand in cinfo.get("parents", [parent_cand]):
+                if source_cand is None:
+                    continue
+                _require(source_cand in candidates and source_cand != cand_id, "invalid candidate parent")
+                edge_ev_id = f"oh:edge:code:{source_cand}->{cand_id}"
                 if edge_ev_id not in existing_ids:
                     trace_store.add_edge(
-                        source=parent_cand,
+                        source=source_cand,
                         target=cand_id,
                         edge_type="code_from",
-                        reason=f"Derived from parent candidate {parent_cand}",
+                        reason=f"Derived from parent candidate {source_cand}",
                         actor=owner_actor,
                         ts=cand_ts,
                         event_id=edge_ev_id,
@@ -700,6 +735,13 @@ def _sync_harness_project_locked(
                 label=f"candidate {cand_id} source",
                 warnings_out=source_warnings,
             )
+            identity = ({logical: sha256_file(workspace_root / physical) for logical, physical in src_files.items()}
+                        if not source_warnings and cand_fields.get("source_sha256") else {})
+            for logical, sha in cinfo.get("source_dependencies", {}).items():
+                physical = _resolve_source_entry(workspace_root, resolved_project_dir,
+                                                 {"path": logical, "sha256": sha}, "candidate dependency", source_warnings)
+                if physical:
+                    src_files[logical] = str(physical.relative_to(workspace_root))
             knowledge_warnings.extend(source_warnings)
             cand_contract = str(cand_fields.get("contract") or "").strip() or None
             raw_declared_source = str(cand_fields.get("source") or "").strip()
@@ -715,10 +757,13 @@ def _sync_harness_project_locked(
                 "parent_candidate": parent_cand if (isinstance(parent_cand, str) and parent_cand in candidates) else None,
                 "producer_run": prod_run if (prod_run and prod_run.lower() not in {"not_applicable", "none"}) else None,
                 "declared_source": declared_source,
+                "source_identity": identity,
                 "source": list(src_files),
                 "source_sha256": cand_source_sha.get(cand_id),
                 "manifest_path": manifest_ref["path"],
-                "description": cand_prose,
+                "description": cinfo.get("summary") or cand_prose,
+                "source_gaps": cinfo.get("source_gaps", []),
+                "parents": cinfo.get("parents", [parent_cand] if parent_cand else []),
                 "assignments": case_assignments(workspace_root, resolved_project_dir, cand_fields,
                                                 runs.get(prod_run, {})),
             }
@@ -1709,6 +1754,9 @@ def _sync_harness_project_locked(
                 hot_nodes = [str(n) for n in (hot_data.get("nodes") or []) if isinstance(n, str) and n]
                 ev_sources = [str(s) for s in (hot_data.get("evidence_sources") or []) if isinstance(s, str) and s]
                 ev_cands = _resolve_evidence_candidates(ev_sources, verified_cand_evidence_paths)
+                for cid in hot_data.get("candidate_ids", []):
+                    if cid in candidates and cid not in ev_cands:
+                        ev_cands.append(cid)
 
                 # Audit immutable evidence snapshots without crashing sync if historical snapshot drifted.
                 ev_snaps: List[Dict[str, Any]] = []
@@ -1946,6 +1994,8 @@ def _sync_harness_project_locked(
                 "verified_at": sync_checked_at,
                 "checked_at": sync_checked_at,
             }
+            if binding.get("candidate_id") in candidates:
+                cooled_entry["candidate_id"] = binding["candidate_id"]
             cooled_records.append(cooled_entry)
             cooled_keys_by_node.setdefault(nid, []).append(cool_key)
 
@@ -1992,7 +2042,12 @@ def _sync_harness_project_locked(
             strategy_nodes_out.append(
                 {
                     "id": nid,
+                    "is_baseline": any(candidates[cid].get("role") == "baseline"
+                                       for cid in cands_by_node.get(nid, [])),
                     "parent": ninfo.get("parent"),
+                    "parents": ninfo.get("parents", [ninfo["parent"]] if ninfo.get("parent") else []),
+                    "conclusion": ninfo.get("conclusion"),
+                    "expected_effect": ninfo.get("expected_effect"),
                     "origin": ninfo.get("origin") or ("derived" if ninfo.get("parent") else "unknown"),
                     "references": ninfo.get("references", []),
                     "status": str(ninfo.get("status") or "open"),
@@ -2094,7 +2149,10 @@ def _sync_harness_project_locked(
                 )
                 existing_ids.add(set_ev_id)
 
-    collect_native_runs(resolved_project_dir, runs, candidates_view, run_records, trace_store, light=light)
+    collect_native_runs(resolved_project_dir, runs, candidates_view, run_records, trace_store,
+                        light=light, whitebox=whitebox)
+    if whitebox:
+        strategy_nodes_out = project_strategy_report(candidates_view, trace_store, strategy_report)
     after_events = trace_store.load_events()
     added_events = len(after_events) - before_count
 
@@ -2127,6 +2185,8 @@ def _sync_harness_project_locked(
         checked_at=sync_checked_at,
     )
     tl_warnings.extend(add_tilelang_bench_phases(resolved_project_dir, execution_timeline, checked_at=sync_checked_at, candidates=candidates_view))
+    if resolved_project_dir.parent.name == ".tilelang-harness":
+        execution_timeline["native_activity"] = native_activity(resolved_project_dir)
     execution_timeline["knowledge_activity"] = knowledge_activity(resolved_project_dir, candidates_view, nodes)
     execution_timeline["missing_timeline_runs"] = sorted(
         path.parent.name for path in (resolved_project_dir / "runs").glob("*/RESULT.md")
@@ -2143,6 +2203,14 @@ def _sync_harness_project_locked(
 
     collect_measurements(workspace_root, resolved_project_dir, candidates_view, runs, upstream_events, trace_store, knowledge_warnings)
     reviewed_origins(workspace_root, resolved_project_dir, candidates_view, cand_manifest_sha)
+    # Optional localized captions for existing immutable project records.
+    captions_path = resolved_project_dir / "captions.zh-CN.json"
+    if captions_path.is_file() and captions_path.resolve() == captions_path:
+        captions = _read_json(captions_path, "Chinese trace captions")
+        for item in strategy_nodes_out + list(candidates_view.values()):
+            caption = captions.get(item.get("id") or item.get("candidate_id"))
+            if isinstance(caption, str) and caption.strip():
+                item["display_caption"] = caption
     operator_harness_view: Dict[str, Any] = {
         "schema": "agent-tracing/operator-harness-view@1",
         "project": {
@@ -2173,6 +2241,7 @@ def _sync_harness_project_locked(
             "warnings": knowledge_warnings,
         },
         "comparison_groups": comparison_groups_out,
+        "tilelang_measurements": measurement_matrix(resolved_project_dir, candidates_view),
         "execution_timeline": execution_timeline,
     }
     oh_content_sig = _short_digest(

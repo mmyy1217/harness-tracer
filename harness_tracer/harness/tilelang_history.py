@@ -6,14 +6,30 @@ import math
 import re
 from statistics import median
 
-from .contracts import parse_aware_iso_instant
+from .contracts import parse_aware_iso_instant, snapshot_blob
 
 
 _OPERATIONS = {"bench_phase_start", "bench_phase_end"}
-_PHASES = {"accuracy", "fallback", "benchmark", "profile"}
+_PHASES = {"accuracy", "fallback", "benchmark", "profile", "environment"}
 _ENDS = {"completed", "failed", "interrupted"}
 _UUID = re.compile(r"[0-9a-f]{32}\Z")
 _RUN_SLUG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}\Z")
+
+
+def native_project(project):
+    """Recognize a plain TileLang project before its first measurement."""
+    if project.parent.name != ".tilelang-harness" or (project / "search/tree.json").exists():
+        return False
+    if any(path.is_file() and path.resolve() == path for path in project.glob("runs/*/history.jsonl")):
+        return True
+    spec = project / "spec.json"
+    if spec.is_file() and spec.resolve() == spec:
+        try:
+            data = json.loads(spec.read_bytes())
+            return isinstance(data, dict) and isinstance(data.get("cases"), dict) and bool(data["cases"])
+        except (OSError, ValueError):
+            pass
+    return False
 
 
 def _is_id(value):
@@ -37,12 +53,14 @@ def _phase_record(record):
     case = response.get("case")
     start = response.get("started_at")
     if (response.get("operation") != operation or not _is_id(evaluation) or not _is_id(span)
-            or kind not in ("bench", "freeze") or not isinstance(phase, str) or phase not in _PHASES
+            or kind not in ("bench", "freeze", "probe") or not isinstance(phase, str) or phase not in _PHASES
             or (case is not None and not isinstance(case, str)) or parse_aware_iso_instant(start) is None):
         raise ValueError("invalid bench phase identity or start")
     row = dict(evaluation_id=evaluation, evaluation_kind=kind, span_id=span, phase=phase,
                case_id=case, started_at=start, ended_at=None, duration_s=None, status="end_unknown",
                source="tilelang_bench")
+    if isinstance(response.get("clock_domain"), str):
+        row["clock_domain"] = response["clock_domain"]
     if operation == "bench_phase_end":
         end, duration, status = (response.get(k) for k in ("ended_at", "duration_s", "status"))
         if (parse_aware_iso_instant(end) is None or type(duration) not in (int, float)
@@ -77,8 +95,8 @@ def _evaluation(result, run_id, rows):
     evaluation = dict(run=run_id, evaluation_id=result.get("evaluation_id"), cases=rows, observed_routes=routes,
                       case_results=result["cases"], profiles=result.get("profiles", []),
                       generation=result.get("generation"), ok=result.get("ok"))
-    for key in ("candidate_id", "promotion_deferred", "promoted", "promoted_groups", "official_comparison",
-                "missing_cases", "ineligible_reasons", "would_promote", "would_promote_groups"):
+    for key in ("candidate_id", "parents", "evaluation_terminal", "promotion_deferred", "promoted", "promoted_groups", "official_comparison",
+                "phase_trace", "case_status", "case_settings", "missing_cases", "ineligible_reasons", "would_promote", "would_promote_groups"):
         if key in result:
             evaluation[key] = result[key]
     if result.get("error"):
@@ -88,7 +106,47 @@ def _evaluation(result, run_id, rows):
     return evaluation
 
 
-def collect_native_runs(project, registered, candidates, run_records, store, *, light=False):
+def _matches_source(candidate, files):
+    identity = candidate.get("source_identity") or candidate.get("files")
+    if identity:
+        return files == identity
+    return bool(candidate.get("source_sha256") and files == {candidate.get("declared_source"): candidate["source_sha256"]})
+
+
+def _native_history(path, include_incomplete):
+    pending = {}
+    finished = set()
+    with path.open("rb") as stream:
+        for raw in stream:
+            if not raw.endswith(b"\n"):
+                break
+            try:
+                record = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(record, dict) or record.get("schema") != "tilelang-harness/history@1":
+                continue
+            args, data = record.get("arguments"), record.get("response")
+            if not isinstance(args, dict) or not isinstance(data, dict):
+                continue
+            op = args.get("operation")
+            if include_incomplete and _is_id(data.get("evaluation_id")):
+                key = data["evaluation_id"]
+                if op == "evaluation_start":
+                    pending[key] = (raw, record)
+                elif op in ("bench", "freeze", "probe"):
+                    finished.add(key)
+            yield raw, record, op, data
+    for key, (raw, record) in pending.items():
+        data = record["response"]
+        kind = data.get("evaluation_kind")
+        if key not in finished and kind in ("bench", "freeze", "probe"):
+            data = {k: v for k, v in data.items() if k != "ok"}
+            data["evaluation_terminal"] = "unknown"
+            yield raw, record, kind, data
+
+
+def collect_native_runs(project, registered, candidates, run_records, store, *, light=False, whitebox=False):
     """Index unregistered measurements by immutable source identity, never by execution order."""
     if project.parent.name != ".tilelang-harness":
         return
@@ -96,81 +154,78 @@ def collect_native_runs(project, registered, candidates, run_records, store, *, 
         rid = path.parent.name
         if rid in registered or not _RUN_SLUG.fullmatch(rid) or path.resolve() != path:
             continue
+        observed_run = False
         evaluated = set()
         evaluations = {}
         summaries = []
-        with path.open("rb") as stream:
-            for raw in stream:
-                if not raw.endswith(b"\n"):
-                    break
-                try:
-                    record = json.loads(raw)
-                except (ValueError, RecursionError):
+        for raw, record, op, result in _native_history(path, whitebox):
+            if op in ("evaluation_start", "bench_phase_start", "bench_phase_end", "activity_start", "activity_end"):
+                observed_run = True
+            if op not in ("bench", "probe", "freeze") or not isinstance(result.get("cases"), dict):
+                continue
+            if op in ("bench", "probe") and result.get("run") != rid:
+                continue
+            files = result.get("frozen_files" if op == "freeze" else "candidate_files") or {}
+            if not isinstance(files, dict):
+                continue
+            registered_id = result.get("candidate_id")
+            if light or registered_id in candidates and candidates[registered_id].get("manifest_path"):
+                if result.get("gate_rejected") or not registered_id:
                     continue
-                if not isinstance(record, dict) or record.get("schema") != "tilelang-harness/history@1":
+                cid = result["candidate_id"]
+                candidate = candidates.get(cid)
+                eid = result.get("evaluation_id")
+                if (not candidate or not _is_id(eid) or not _matches_source(candidate, files)
+                        or light and (candidate["generation"] != result.get("generation") or
+                                      (op == "freeze") != (candidate["role"] == "baseline"))):
+                    raise ValueError(f"invalid ledger identity in {rid}/{eid}")
+                if eid in evaluations:
+                    if evaluations[eid] != result:
+                        raise ValueError(f"conflicting evaluation in {rid}/{eid}")
                     continue
-                args, result = record.get("arguments"), record.get("response")
-                if not isinstance(args, dict) or not isinstance(result, dict):
+                evaluations[eid] = result
+            else:
+                identity = files or result.get("generation") or [rid, result.get("evaluation_id")]
+                prefix = op
+                if whitebox:
+                    prefix = "freeze" if op == "freeze" else "bench"
+                    identity = files or [rid, result.get("evaluation_id")]
+                    if op == "freeze":
+                        identity = [result.get("generation"), identity]
+                digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+                cid = f"{prefix}-{digest[:16]}"
+                title = "冻结基线" if op == "freeze" else "实测源码" if files else "源码未知"
+                candidate = candidates.setdefault(cid, dict(candidate_id=cid, description=title,
+                    source=list(files), source_identity=files, assignments={"cases": {}}, bench_results=[]))
+                store.add_attempt(title=f"{title} · {rid}", attempt_id=cid, capture_git=False,
+                                  event_id=f"oh:native:{cid}", ts_unknown=True)
+            evaluated.add(cid)
+            rows = _paired_rows(result["cases"])
+            summary = ["评测开始，终态未知"] if result.get("evaluation_terminal") == "unknown" else []
+            for name, data in result["cases"].items():
+                if not isinstance(data, dict):
                     continue
-                op = args.get("operation")
-                if op not in ("bench", "freeze") or not isinstance(result.get("cases"), dict):
-                    continue
-                if op == "bench" and result.get("run") != rid:
-                    continue
-                files = result.get("candidate_files" if op == "bench" else "frozen_files") or {}
-                if not isinstance(files, dict):
-                    continue
-                if light:
-                    if result.get("gate_rejected") or not result.get("candidate_id"):
-                        continue
-                    cid = result["candidate_id"]
-                    candidate = candidates.get(cid)
-                    eid = result.get("evaluation_id")
-                    if (not candidate or not _is_id(eid) or candidate["files"] != files
-                            or candidate["generation"] != result.get("generation")
-                            or (op == "freeze") != (candidate["role"] == "baseline")):
-                        raise ValueError(f"invalid ledger identity in {rid}/{eid}")
-                    if eid in evaluations:
-                        if evaluations[eid] != result:
-                            raise ValueError(f"conflicting evaluation in {rid}/{eid}")
-                        continue
-                    evaluations[eid] = result
-                else:
-                    identity = files or result.get("generation") or [rid, result.get("evaluation_id")]
-                    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-                    cid = f"{op}-{digest[:16]}"
-                    title = "冻结基线" if op == "freeze" else "实测源码"
-                    candidate = candidates.setdefault(cid, dict(candidate_id=cid, description=title,
-                        source=list(files), source_identity=files, assignments={"cases": {}}, bench_results=[]))
-                    store.add_attempt(title=f"{title} · {rid}", attempt_id=cid, capture_git=False,
-                                      event_id=f"oh:native:{cid}", ts_unknown=True)
-                evaluated.add(cid)
-                rows = _paired_rows(result["cases"])
-                summary = []
-                for name, data in result["cases"].items():
-                    if not isinstance(data, dict):
-                        continue
-                    samples = data.get("samples_ms")
-                    value = rows.get(name)
-                    timing = f"{value[1]:.4g} ms · {value[2]:.3g}×" if value else ""
-                    if isinstance(samples, list) and samples and all(map(_positive, samples)):
-                        timing = f"{median(samples):.4g} ms"
-                    summary.append(f"{name} · accuracy={data.get('accuracy')} {timing}")
-                if result.get("error"):
-                    summary.append(str(result["error"]))
-                summaries.extend(summary)
-                candidate["bench_results"].append(_evaluation(result, rid, rows))
-                artifacts = []
-                for name, sha in files.items():
-                    if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
-                        blob = project / "sources" / sha
-                        if blob.resolve() == blob and blob.is_file() and hashlib.sha256(blob.read_bytes()).hexdigest() == sha:
-                            artifacts.append(store.reference_artifact(str(blob), kind="source", copy_if_small=True))
-                key = result["evaluation_id"] if light and result.get("candidate_id") else hashlib.sha256(raw).hexdigest()
-                store.add_evidence(title=rid, attempt_id=cid, primitive="eval_accuracy",
-                    source=str(path.relative_to(project.parent.parent)), summary="\n".join(summary),
-                    artifacts=artifacts, event_id=f"oh:native-result:{rid}:{key}", ts=record.get("timestamp"))
-        if evaluated:
+                samples = data.get("samples_ms")
+                value = rows.get(name)
+                timing = f"{value[1]:.4g} ms · {value[2]:.3g}×" if value else ""
+                if isinstance(samples, list) and samples and all(map(_positive, samples)):
+                    timing = f"{median(samples):.4g} ms"
+                summary.append(f"{name} · accuracy={data.get('accuracy')} {timing}")
+            if result.get("error"):
+                summary.append(str(result["error"]))
+            summaries.extend(summary)
+            candidate.setdefault("bench_results", []).append(_evaluation(result, rid, rows))
+            artifacts = []
+            for name, sha in files.items():
+                if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                    blob = snapshot_blob(project, sha)
+                    if blob:
+                        artifacts.append(store.reference_artifact(str(blob), kind="source", copy_if_small=True))
+            key = result["evaluation_id"] if light and result.get("candidate_id") else hashlib.sha256(raw).hexdigest()
+            store.add_evidence(title=rid, attempt_id=cid, primitive="eval_accuracy",
+                source=str(path.relative_to(project.parent.parent)), summary="\n".join(summary),
+                artifacts=artifacts, event_id=f"oh:native-result:{rid}:{key}", ts=record.get("timestamp"))
+        if evaluated or observed_run:
             run_records[rid] = dict(stage="bench", lifecycle_status="recorded", summary="\n".join(summaries),
                                     evaluated_candidate_id=next(iter(evaluated)) if len(evaluated) == 1 else None)
 
@@ -189,13 +244,17 @@ def _collect_bench_result(record, run, candidates):
     roles.update((run.get("input_candidate_id"), run.get("evaluated_candidate_id")))
     for cid in roles:
         candidate = candidates.get(cid, {})
-        digest = candidate.get("source_sha256")
         if result.get("candidate_id") and result["candidate_id"] != cid:
             continue
-        if digest and files.get(candidate.get("declared_source")) == digest:
+        if (candidate.get("manifest_path") or candidate.get("declared_source")) and _matches_source(candidate, files):
             rows = _paired_rows(cases)
             if rows or result.get("decision") or result.get("error"):
-                candidate.setdefault("bench_results", []).append(_evaluation(result, run["run_id"], rows))
+                previous = candidate.setdefault("bench_results", [])
+                if result.get("evaluation_id") and any(
+                       item.get("run") == run["run_id"] and item.get("evaluation_id") == result["evaluation_id"]
+                       for item in previous):
+                    continue
+                previous.append(_evaluation(result, run["run_id"], rows))
 
 
 def _read_phases(path, run, candidates):
@@ -266,9 +325,11 @@ def add_tilelang_bench_phases(project_dir, execution_timeline, *, checked_at, ca
             start = parse_aware_iso_instant(row["started_at"])
             end = parse_aware_iso_instant(row["ended_at"]) if row["ended_at"] is not None else start
             duration = row["duration_s"]
-            aligned = (lo is not None and hi is not None and lo <= start <= end <= hi
+            # Window overlap alone does not establish that two machines share a clock.
+            same_clock = row.get("clock_domain") and row["clock_domain"] == run.get("coordinator_clock_domain")
+            aligned = bool(same_clock and lo is not None and hi is not None and lo <= start <= end <= hi
                        and (duration is None or abs(end - start - duration) < 1))
-            span = dict(row, aligned=aligned, source_path=source_path)
+            span = dict(row, aligned=aligned, alignment_basis="same_clock" if same_clock else "unverified", source_path=source_path)
             binding = evaluations.get(row["evaluation_id"])
             if binding:
                 cid, evaluation = binding
@@ -306,13 +367,20 @@ def knowledge_activity(project, candidates, nodes=None):
                 if isinstance(result, dict) and isinstance(args.get("distill"), dict):
                     entry, saved = args["distill"], result.get("distilled")
                     if isinstance(saved, dict) and saved.get("id") and saved.get("written") is not False:
-                        producer = entry.get("candidate_id")
-                        matches = evaluated_by.get(entry.get("evaluation_id"), set())
-                        if producer is None and len(matches) == 1:
-                            producer = next(iter(matches))
+                        context = result.get("context") or {}
+                        producer = context.get("candidate_id", entry.get("candidate_id"))
+                        matches = evaluated_by.get(context.get("evaluation_id", entry.get("evaluation_id")), set())
+                        node = context.get("search_node_id", entry.get("search_node_id"))
+                        conflict = len(matches) > 1 or bool(matches and producer and producer not in matches)
+                        resolved = producer or (next(iter(matches)) if len(matches) == 1 else None)
+                        owner = candidates.get(resolved, {}).get("search_node_id")
+                        if owner and node and node != owner:
+                            conflict = True
                         events.append(dict(run=path.parent.name, at=row.get("timestamp"), kind="created",
                             card=saved["id"], title=entry.get("title"), body=entry.get("body") or entry.get("summary"),
-                            producer=producer if producer in candidates else None, citations=[]))
+                            producer=resolved if not conflict and resolved in candidates else None,
+                            producer_node=(node or owner) if not conflict else None,
+                            context_conflict=conflict, reason=context.get("reason"), citations=[]))
                     continue
                 if not isinstance(result, dict):
                     continue
@@ -348,6 +416,10 @@ def knowledge_activity(project, candidates, nodes=None):
             if ref.get("kind") == "knowledge" and ref.get("read_id") in reads:
                 read = reads[ref["read_id"]]
                 ref["card"] = read["card"]
+                for field in ("excerpt", "source"):
+                    value = (read.get("context") or {}).get(field)
+                    if value:
+                        ref.setdefault(field, value)
                 read["citations"].append(dict(node=nid, hypothesis=node.get("hypothesis"),
                                               contribution=ref.get("contribution")))
     return sorted(events, key=lambda event: event.get("at") or "")

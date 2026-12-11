@@ -3,8 +3,9 @@ function renderMatrix() {
   if (!el) return;
   const oh = ohData();
   const groups = (oh && Array.isArray(oh.comparison_groups)) ? oh.comparison_groups : [];
+  const native = renderTilelangMeasurements(oh?.tilelang_measurements);
   if (!groups.length) {
-    el.innerHTML = '<div class="empty-state">暂无带比较契约的候选评测数据。</div>';
+    el.innerHTML = native || '<div class="empty-state">暂无带比较契约的候选评测数据。</div>';
     return;
   }
 
@@ -175,5 +176,116 @@ function renderMatrix() {
     </div>`;
   }).join('');
 
-  el.innerHTML = isoBanner + cardsHtml;
+  el.innerHTML = native + isoBanner + cardsHtml;
+}
+
+function caseRooflinePlot(point, status, evidence, color) {
+  const log = x => Number.isFinite(x) && x > 0 ? Math.log10(x) : null;
+  const intensity = log(point.arithmetic_intensity), achieved = log(point.achieved_gflops);
+  if (intensity == null || achieved == null) return '';
+  const calibration = point.measured_ceilings || {};
+  const models = [
+    {peak:log(point.peak_gflops), bw:log(point.memory_bandwidth_gbps), color:'#52728e', name:'目录上限'},
+    {peak:log(calibration.peak_gflops), bw:log(calibration.memory_bandwidth_gbps), color:'#278465', name:'实测上限'},
+  ].filter(m => m.peak != null || m.bw != null);
+  const knees = models.filter(m => m.peak != null && m.bw != null).map(m => m.peak - m.bw);
+  const lo = Math.min(intensity, ...knees) - .4, hi = Math.max(intensity, ...knees) + .4;
+  const xy = (m,x) => [x, Math.min(m.peak ?? Infinity, m.bw == null ? Infinity : m.bw + x)];
+  const curves = models.map(m => [lo, ...knees.slice().sort((a,b)=>a-b), hi].map(x=>xy(m,x)));
+  const ys = [achieved, ...curves.flat().map(p=>p[1])];
+  const bottom = Math.min(...ys) - .2, top = Math.max(...ys) + .2;
+  const x = value => 64 + 240 * (value - lo) / (hi - lo);
+  const y = value => 105 - 73 * (value - bottom) / (top - bottom);
+  const coord = values => x(values[0])+','+y(values[1]);
+  const curvesHtml = curves.map((c,i) => '<polyline points="'+c.map(coord).join(' ')+'" fill="none" stroke="'+
+    models[i].color+'" stroke-width="2"><title>'+models[i].name+'</title></polyline>').join('');
+  return '<svg viewBox="0 0 330 144" width="330" role="img" aria-label="用例 Roofline 对数坐标图">' +
+    '<g fill="currentColor" font-size="10"><text x="7" y="16">GFLOP/s</text>'+
+    '<text x="160" y="139">FLOP/byte</text><text x="5" y="38">10^'+top.toFixed(1)+'</text>'+
+    '<text x="5" y="105">10^'+bottom.toFixed(1)+'</text><text x="60" y="119">10^'+lo.toFixed(1)+'</text>'+
+    '<text x="274" y="119">10^'+hi.toFixed(1)+'</text></g>'+
+    '<path d="M64 27 V105 H304" fill="none" stroke="currentColor"/>'+curvesHtml+
+    (evidence === '输入依据齐全' ? '' : '<ellipse cx="'+x(intensity)+'" cy="'+y(achieved)+'" rx="7" ry="7" fill="none" stroke="'+color+'" stroke-dasharray="2 2"/>') +
+    '<circle cx="'+x(intensity)+'" cy="'+y(achieved)+'" r="4" fill="'+color+'"><title>'+esc(status+' · '+evidence)+'</title></circle></svg>';
+}
+
+function renderRooflineEvidence(response, row) {
+  if (!response) return '';
+  const point = response.result;
+  if (!point) return '<div>Roofline 分析失败 · ' + esc(response.error || '原因未知') + '</div>';
+  function v(x) { return Number.isFinite(x) ? esc(fmtVal(x)) : '未知'; }
+  const ceilings = point.measured_ceilings;
+  const missing = point.missing_evidence;
+  const status = !row ? '独立分析' : row.complete === false ? '结束状态未知' : row.official_comparison === true ?
+    '正式评测' : row.official_comparison === false ? '非正式评测' : '评测资格未知';
+  const color = {'正式评测':'#137354','非正式评测':'#b25817','结束状态未知':'#aa385e','评测资格未知':'#687383','独立分析':'#5b55a4'}[status];
+  const evidence = !Array.isArray(missing) ? '输入依据未知' : missing.length ? '缺少输入依据 ' + missing.join('、') : '输入依据齐全';
+  const metadata = {输入: point.inputs, 输入依据: point.input_evidence, 计算峰值来源: point.peak_source,
+    带宽来源: point.bandwidth_source, 校准记录: ceilings};
+  return '<details><summary>Roofline · ' + v(point.achieved_gflops) + ' GFLOP/s · ' + status + ' · ' + esc(evidence) + '</summary>' +
+    caseRooflinePlot(point, status, evidence, color) + '<div>' + esc([point.device,point.dtype,point.engine].filter(Boolean).join(' · ')) +
+    ' · 算术强度 ' + v(point.arithmetic_intensity) + ' FLOP/byte</div>' +
+    '<div>目录上限 · ' + v(point.peak_gflops) + ' GFLOP/s · ' + v(point.memory_bandwidth_gbps) + ' GB/s</div>' +
+    '<div>实测上限 · ' + (ceilings ? v(ceilings.peak_gflops) + ' GFLOP/s · ' +
+      v(ceilings.memory_bandwidth_gbps) + ' GB/s' : '未提供校准记录') + '</div>' +
+    '<pre>' + esc(JSON.stringify(metadata, null, 2)) + '</pre></details>';
+}
+
+function renderTilelangMeasurements(data) {
+  if (!data?.rows?.length && !data?.rooflines?.length) return '';
+  const status = {measured:'已测', not_requested:'未请求', not_measured:'未计时', failed:'失败',
+    interrupted:'中断', unknown:'未知', no_measurement_record:'未见测量记录'};
+  const groups = new Map();
+  for (const row of data.rows || []) {
+    const group = row.generation || '基线代次未知';
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(row);
+  }
+  const panels = Array.from(groups, ([generation, rows]) => {
+    const cases = new Set();
+    for (const row of rows) {
+      for (const mapping of [row.case_settings, row.cases, row.case_status]) {
+        for (const name of Object.keys(mapping || {})) cases.add(name);
+      }
+    }
+    const heads = Array.from(cases, name => '<th scope="col">' + esc(name) + '</th>').join('');
+    const lines = rows.map(row => {
+      const values = Array.from(cases, name => {
+        const m = row.cases?.[name] || {};
+        const state = status[row.case_status?.[name]] || '未知';
+        const samples = m.candidate_ms || m.samples_ms;
+        let measurement = '';
+        if (Array.isArray(samples) && samples.length && samples.every(Number.isFinite)) {
+          const sorted = samples.slice().sort((a,b) => a-b);
+          const half = Math.floor(sorted.length / 2);
+          const median = sorted.length % 2 ? sorted[half] : sorted[half-1]/2 + sorted[half]/2;
+          measurement = '<div>' + esc(fmtVal(median)) + ' ms</div>';
+        }
+        const {roofline, ...metrics} = m;
+        return '<td><strong>' + state + '</strong>' + measurement +
+          (m.failure ? '<div>' + esc(m.failure.reason) + '</div>' : '') + renderRooflineEvidence(roofline, row) +
+          (Object.keys(metrics).length ? '<details><summary>用例指标</summary><pre>' +
+            esc(JSON.stringify(metrics,null,2)) + '</pre></details>' : '') + '</td>';
+      }).join('');
+      const eligibility = row.complete === false ? '结束状态未知' : row.official_comparison === true ? '正式评测' :
+        row.official_comparison === false ? '非正式评测' : '';
+      const detail = {评测:row.evaluation_id, 运行:row.run, 设备:row.device, 环境:row.environment,
+        计时方式:row.timing_mode, 对照基线:row.baseline_evaluation_id, 评测错误:row.error, 不可晋升原因:row.ineligible_reasons};
+      return '<tr><th scope="row">' + esc(row.candidate_id || '未关联候选') +
+        (eligibility ? '<div>'+eligibility+'</div>' : '') +
+        (row.run ? '<details><summary>'+esc(row.run)+'</summary><pre>'+esc(JSON.stringify(detail,null,2))+
+          '</pre></details>' : '') + '</th>' + values + '</tr>';
+    }).join('');
+    return '<div class="mx-group"><div class="mx-group-head">逐用例实测 · ' + esc(generation) +
+      '</div><div class="mx-scroll"><table class="mx-table"><thead><tr><th>候选 / 运行</th>'+heads+
+      '</tr></thead><tbody>'+lines+'</tbody></table></div></div>';
+  });
+  for (const call of data.rooflines || []) {
+    const args = call.arguments || {};
+    panels.push('<div class="mx-group"><div class="mx-group-head">' +
+      esc([call.run, args.candidate_id || '未关联候选', args.case || '用例未知'].join(' · ')) +
+      '</div>' + renderRooflineEvidence(call.response) + '</div>');
+  }
+  for (const warning of data.warnings || []) panels.push('<div>'+esc(warning)+'</div>');
+  return panels.join('');
 }

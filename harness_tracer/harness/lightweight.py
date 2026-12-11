@@ -2,7 +2,7 @@
 import re
 from pathlib import PurePosixPath
 
-from .contracts import MAX_CODE_SNAPSHOT_BYTES, _require, _verify_ref
+from .contracts import MAX_CODE_SNAPSHOT_BYTES, _require, snapshot_blob
 from .strategies import case_assignments
 
 SCHEMA = "tilelang-harness/search@1"
@@ -34,17 +34,22 @@ def project_candidates(project, tree, store):
             _require(row["origins"] and all(c in candidates for c in row["origins"]), "invalid candidate origin")
         arts = []
         _require(isinstance(candidate["files"], dict) and candidate["files"], "empty candidate file set")
-        for name, sha in candidate["files"].items():
+        files = {**candidate.get("source_dependencies", {}), **candidate["files"]}
+        source_gaps = list(candidate.get("source_gaps", []))
+        for name, sha in files.items():
             logical = PurePosixPath(name)
             _require(name and not logical.is_absolute() and ".." not in logical.parts and re.fullmatch("[0-9a-f]{64}", sha),
                      "invalid source identity")
-            path = (project / "sources" / sha).relative_to(workspace).as_posix()
-            _verify_ref(workspace, project, dict(path=path, sha256=sha), "lightweight source")
+            blob = snapshot_blob(project, sha)
+            if blob is None:
+                source_gaps.append(f"缺少源码快照：{name}")
+                continue
+            path = blob.relative_to(workspace).as_posix()
             art = store.reference_artifact(path, kind="code_snapshot", copy_if_small=True,
                                            max_copy_bytes=MAX_CODE_SNAPSHOT_BYTES)
             arts.append(dict(art, source_path=art["path"], path=name))
         artifacts[cid] = arts
-        view[cid] = dict(candidate, candidate_id=cid, source=list(candidate["files"]), source_identity=candidate["files"],
+        view[cid] = dict(candidate, candidate_id=cid, source=list(files), source_identity=candidate["files"], source_gaps=source_gaps,
                          description=candidate.get("summary") or candidate["title"],
                          assignments=assignments, bench_results=[])
     for cid, item in view.items():
@@ -53,7 +58,10 @@ def project_candidates(project, tree, store):
         store.add_action(primitive="write_kernel", title=item["title"], attempt_id=cid,
                          artifacts=artifacts[cid], event_id=f"oh:light-source:{cid}", ts_unknown=True)
     for cid, item in view.items():
-        if parent := item.get("parent_candidate"):
+        for parent in item.get("parents", [item.get("parent_candidate")]):
+            if parent is None:
+                continue
+            _require(parent in candidates and parent != cid, "invalid candidate parent")
             store.add_edge(source=parent, target=cid, edge_type="code_from",
                            event_id=f"oh:edge:code:{parent}->{cid}", ts_unknown=True)
     return view

@@ -271,7 +271,8 @@ function renderOhBar() {
   const tabMatrix = document.getElementById('tab-matrix');
   const mxGroups = (oh && Array.isArray(oh.comparison_groups)) ? oh.comparison_groups : [];
   if (tabMatrix) {
-    tabMatrix.style.display = mxGroups.length > 0 ? '' : 'none';
+    const native = oh?.tilelang_measurements;
+    tabMatrix.style.display = mxGroups.length || native?.rows?.length || native?.rooflines?.length ? '' : 'none';
     tabMatrix.textContent = mxGroups.length > 1 ? `对照表 (${mxGroups.length})` : '对照表';
   }
 
@@ -1201,3 +1202,5 @@ function toggleViewerTheme() {
   updateThemeButton();
 }
 updateThemeButton();
+
+if (location.hash === '#timeline') switchView('timeline');

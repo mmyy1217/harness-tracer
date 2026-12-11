@@ -613,6 +613,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--project-dir", type=Path, required=True,
                     help="Path to .tilelang-harness/<project> or .workspace/<project>")
     sp.add_argument("--no-render", action="store_true", help="Sync events and watermark without rendering index.html")
+    sp.add_argument("--whitebox", action="store_true", help="Reconstruct a strategy view from native evaluation records")
+    sp.add_argument("--strategy-report", type=Path, help="Optional post-run strategy groups for --whitebox")
 
     # check / guard / doctor / upgrade
     sp = sub.add_parser("check", parents=[common], help="Check trace quality, primary metrics, causal reasons, and handoff readiness")
@@ -1219,6 +1221,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 store=explicit_store,
                 trace_id=args.trace,
                 render=not args.no_render,
+                whitebox=args.whitebox,
+                strategy_report=args.strategy_report,
             )
             prom = f", promoted={summary['promoted_candidate_id']}" if summary.get("promoted_candidate_id") else ""
             best = f", best={summary['best_attempt_id']}" if summary.get("best_attempt_id") else ""

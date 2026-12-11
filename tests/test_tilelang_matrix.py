@@ -1,0 +1,57 @@
+import json
+import subprocess
+from pathlib import Path
+
+from harness_tracer.harness_sync import sync_harness_project
+
+
+def test_native_matrix_shows_checkpoints_failures_scope_and_roofline(tmp_path):
+    root = tmp_path.resolve() / ".tilelang-harness" / "matrix"
+    path = root / "runs/test/history.jsonl"
+    path.parent.mkdir(parents=True)
+    good = dict(run="test", evaluation_id="a"*32, generation="g", candidate_files={"kernel.py": "1"*64})
+    starting = dict(good, evaluation_kind="bench", case_status={"left": "not_measured", "right": "not_measured", "tail": "not_measured"})
+    roofline = dict(ok=True, result=dict(achieved_gflops=10, arithmetic_intensity=2, peak_gflops=30, missing_evidence=["ops"],
+                                         measured_ceilings=dict(peak_gflops=22, source="calibration.json")))
+    metrics = dict(accuracy=True, candidate_ms=[3, 4], baseline_ms=[5, 6], ratio=.65, roofline=roofline)
+    failed = dict(good, evaluation_id="b"*32, ok=False, cases={"left":dict(accuracy=False)},
+                  case_status={"left":"failed", "right":"not_requested"})
+    records = [("evaluation_start", starting), ("bench_case",dict(good, case="left", data=metrics)),
+               ("bench_phase_end", dict(good, case="right", phase="accuracy", status="failed")),
+               ("bench_phase_end", dict(good, case="left", phase="profile", status="interrupted")),
+               ("bench",failed)]
+    path.write_text("".join(json.dumps(dict(schema="tilelang-harness/history@1", arguments=dict(operation=op),
+        response=data))+"\n" for op,data in records))
+    result = sync_harness_project(root)
+    dag = json.loads(Path(result["viewer_path"]).with_name("meta.json").read_text())["operator_harness"]
+    data = dag["tilelang_measurements"]
+    first, second = data["rows"]
+    assert first["case_status"] == {"left":"measured","right":"failed","tail":"unknown"} and not first["complete"]
+    assert second["case_status"] == {"left":"failed","right":"not_requested"}
+    asset = Path(__file__).resolve().parents[1] / "harness_tracer/viewer/assets/js/matrix.js"
+    # Exercise the bundled renderer against the actual sync payload without a browser or device.
+    js = asset.read_text() + "\nconst esc=String, fmtVal=String; console.log(renderTilelangMeasurements(JSON.parse(require('fs').readFileSync(0))))"
+    out = subprocess.run(["node", "-e", js], input=json.dumps(data), text=True, capture_output=True, check=True).stdout
+    for word in ("已测", "未知", "失败", "未请求", "3.5 ms", "目录上限", "实测上限", "calibration.json", "<polyline", "<circle", "<ellipse", "缺少输入依据 ops", "GFLOP/s · 结束状态未知"):
+        assert word in out
+
+
+def test_managed_candidate_without_registered_run_binds_once_by_full_source(tmp_path):
+    from harness_tracer.harness.tilelang_history import collect_native_runs, _collect_bench_result
+    from unittest.mock import Mock
+    root = tmp_path.resolve() / ".tilelang-harness" / "test"
+    path = root / "runs/test/history.jsonl"
+    path.parent.mkdir(parents=True)
+    files = {"kernel.py": "a"*64, "helper.py": "b"*64}
+    cid = "C3"
+    candidates = {cid: dict(candidate_id=cid, manifest_path="C3.md", source_identity=files)}
+    result = dict(run="test", candidate_id=cid, candidate_files=files, evaluation_id="e"*32,
+                  cases={"one": dict(baseline_ms=[1], candidate_ms=[2], ratio=2)})
+    record = dict(schema="tilelang-harness/history@1", arguments=dict(operation="bench"), response=result)
+    path.write_text(json.dumps(record)+"\n")
+    collect_native_runs(root, {}, candidates, {}, Mock())
+    _collect_bench_result(record, dict(run_id="test", evaluated_candidate_id=cid), candidates)
+    assert list(candidates) == [cid] and len(candidates[cid]["bench_results"]) == 1
+    record["response"] = dict(result, evaluation_id="d"*32, candidate_files={"kernel.py": "a"*64})
+    _collect_bench_result(record, dict(run_id="test", evaluated_candidate_id=cid), candidates)
+    assert len(candidates[cid]["bench_results"]) == 1

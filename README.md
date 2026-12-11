@@ -26,6 +26,15 @@ python3 .agents/skills/harness-tracer-example/scripts/demo.py \
 
 示例需要 Python 3.10+ 和支持阶段记录的 TileLang Harness 版本。输出中的 `viewer_path` 指向离线 HTML，`cpu_diagnostic_measurements` 给出四组尺寸的本机复测结果。
 
+使用支持原生采集的 TileLang Harness 时，第一次评测就会记录阶段时间。已有项目可随时打开，以下示例在算子工作区运行，将 `decode` 换为项目名。
+
+```bash
+harness-tracer sync-harness --project-dir .tilelang-harness/decode
+harness-tracer --dir .tilelang-harness/decode/tracing --trace harness-decode serve --follow-harness
+```
+
+第一条命令生成离线页面，第二条提供随运行更新的本机页面。宿主工具区间、候选归属和硬件校准均依赖来源证据，页面保留未观测状态。
+
 ## 配合 Operator Harness 使用
 
 在 Operator Harness 工作区（如 `tilelang-mlir-ascend` 的受管工作区）中，**`.workspace/<project>/`（`project.json`、`search/tree.json`、候选与评测证据）是唯一权威事实源**。

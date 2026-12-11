@@ -252,9 +252,10 @@ function computeUnifiedFocus(model) {
       seen.add(nid);
       stratsOut.add(nid);
       const sn = model.nodeById.get(nid);
-      if (sn && sn.parent && model.nodeById.has(sn.parent)) {
-        stratEdgesOut.add(`strat:${sn.parent}->${nid}`);
-        if (!seen.has(sn.parent)) stack.push(sn.parent);
+      for (const parent of sn?.parents || [sn?.parent]) {
+        if (!parent || !model.nodeById.has(parent)) continue;
+        stratEdgesOut.add(`strat:${parent}->${nid}`);
+        if (!seen.has(parent)) stack.push(parent);
       }
     }
   }
@@ -475,7 +476,7 @@ function renderCandidateSubCardHtml(att, model, hl) {
     ? `<span class="pill" style="font-size:10px;padding:0 5px;color:var(--day-teal, #5eead4);border-color:rgba(20,184,166,.4)" title="所属评测组 ${esc(candEntries[0].group.group_id)}">${esc(candEntries[0].group.group_id)}</span>`
     : '';
   const promTag = isPromoted
-    ? `<span class="pill" title="${esc((DAG.promoted_info && DAG.promoted_info.reason) || 'tree.best (promote-candidate)')}" style="background:rgba(139,92,246,.22);color:var(--day-purple, #c4b5fd);border-color:rgba(139,92,246,.5);font-size:10px;padding:0 5px">⬆ promoted</span>`
+    ? `<span class="pill" title="${esc((DAG.promoted_info && DAG.promoted_info.reason) || 'tree.best (promote-candidate)')}" style="background:rgba(139,92,246,.22);color:var(--day-purple, #c4b5fd);border-color:rgba(139,92,246,.5);font-size:10px;padding:0 5px">⬆ 已晋升</span>`
     : '';
   const selTag = isSelectedDelivery
     ? '<span class="pill" style="background:rgba(59,130,246,.22);color:var(--day-blue, #93c5fd);border-color:rgba(59,130,246,.5);font-size:10px;padding:0 5px">当前交付</span>'
@@ -557,14 +558,14 @@ function renderCandidateSubCardHtml(att, model, hl) {
 
   const accuracyPassed = candEntries.length > 0 && candEntries.every(({ entry }) => entry.accuracy_status === 'passed');
   const stBadgeCls = (isDiagOnly && st === 'passed') ? 'st-diagnostic' : statusClass(st);
-  const stBadgeTxt = (isDiagOnly && st === 'passed') ? 'passed(诊断)' : harnessCandidateStatus(st);
+  const stBadgeTxt = (isDiagOnly && st === 'passed') ? '通过（诊断）' : harnessCandidateStatus(st);
   const oh = ohData() || {};
   const candidate = (oh.candidates || {})[att.id] || {};
   const batches = candidate.unaccepted_measurements || [];
   const latest = batches[batches.length - 1];
   const row = latest?.rows?.[0];
   const observation = row ? [row.case, row.variant, row.value, row.unit].join(' ') : latest?.run_id;
-  const summary = candidate.description || candidate.mechanism_id || '';
+  const summary = candidate.display_caption || candidate.description || candidate.mechanism_id || '';
   const delivered = (oh.deliveries || []).some(d => d.candidate_id === att.id);
   const isAncestor = Boolean(hl && hl.ancestorCands && hl.ancestorCands.has(att.id));
   const isChild = Boolean(hl && hl.childCands && hl.childCands.has(att.id));
@@ -693,15 +694,16 @@ function renderUnifiedHarnessDag() {
   const visNodeIds = new Set(visibleNodes.map(n => n.id));
   const stratEdges = [];
   for (const sn of visibleNodes) {
-    if (!sn.synthetic && sn.parent && visNodeIds.has(sn.parent)) {
+    for (const parent of sn.parents || [sn.parent]) {
+      if (sn.synthetic || !parent || !visNodeIds.has(parent)) continue;
       stratEdges.push({
-        source: sn.parent,
+        source: parent,
         target: sn.id,
         kind: 'code',
         type: 'strategy_child',
         color: '#14b8a6',
-        label: sn.mechanism_id || '',
-        reason: sn.hypothesis || '',
+        label: sn.parent_reasons?.[parent] ? '由候选关系推导' : sn.mechanism_id || '',
+        reason: sn.parent_reasons?.[parent] || sn.hypothesis || '',
       });
     }
   }
@@ -824,13 +826,13 @@ function renderUnifiedHarnessDag() {
     return `<div class="${cardCls}" style="left:${x}px;top:${y}px" ${stratAttr} data-compound-id="${esc(sn.id)}">
       <div class="node-head">
         <span class="node-id" style="color:var(--day-teal, #5eead4)">${esc(idLabel)} ${esc(sn.optimization_category || '')} ${curTag}${warnTag}</span>
-        <span class="status-badge ${statusClass(sn.status || 'open')}">${esc(sn.status || 'open')}</span>
+        <span class="status-badge ${statusClass(sn.status || 'open')}">${esc(harnessCandidateStatus(sn.status || 'open'))}</span>
       </div>
-      <div class="node-title" title="${esc(sn.hypothesis || idLabel)}">${esc(sn.title || sn.hypothesis || idLabel)}</div>
+      <div class="node-title" title="${esc(sn.hypothesis || idLabel)}">${esc(sn.display_caption || sn.title || sn.hypothesis || idLabel)}</div>
       ${mechTag ? `<div class="metric-row" style="margin-bottom:5px">${mechTag}</div>` : ''}
       ${sn.scope ? `<div class="compound-scope" title="${esc(sn.scope)}">范围: ${esc(sn.scope)}</div>` : ''}
       <div class="compound-cands"${gutterStyle}>${candsHtml}</div>
-      ${sn.synthetic ? '' : `<div class="node-foot"><span>${esc(runMeta)}</span><span>Hot ${(sn.hot_ids || []).length} · Cooled ${(sn.cooled_keys || []).length}</span></div>`}
+      ${sn.synthetic ? '' : `<div class="node-foot"><span>${esc(runMeta)}</span><span>待验证知识 ${(sn.hot_ids || []).length} · 已沉淀知识 ${(sn.cooled_keys || []).length}</span></div>`}
     </div>`;
   }).join('');
 

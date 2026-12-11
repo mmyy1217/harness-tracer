@@ -1,0 +1,101 @@
+"""Project a strategy report over recorded candidate and evaluation identities."""
+from collections import defaultdict
+from hashlib import sha256
+
+
+def _group(title, candidates, *, basis="", baseline=False, origin="unknown"):
+    key = sha256("\n".join(sorted(candidates)).encode()).hexdigest()[:16]
+    return dict(id=f"N-{key}", title=title, hypothesis=basis or title, candidate_ids=list(candidates),
+                parent=None, parents=[], is_baseline=baseline, origin=origin, status="open")
+
+
+def _groups(candidates, report):
+    assigned = set()
+    groups = []
+    if report is not None:
+        if not isinstance(report, dict) or not isinstance(report.get("strategies"), list):
+            raise ValueError("strategy report needs a strategies array")
+        for entry in report["strategies"]:
+            if not isinstance(entry, dict):
+                raise ValueError("each inferred strategy must be an object")
+            title, basis, ids = (entry.get(key) for key in ("title", "basis", "candidate_ids"))
+            if (not all(isinstance(v, str) and v.strip() for v in (title, basis))
+                    or not isinstance(ids, list) or not ids or not all(isinstance(cid, str) for cid in ids)):
+                raise ValueError("each inferred strategy needs a title, basis and candidate IDs")
+            if len(set(ids)) != len(ids) or assigned.intersection(ids) or any(
+                    cid not in candidates or cid.startswith("freeze-") for cid in ids):
+                raise ValueError("inferred strategy has a missing, baseline or duplicate candidate")
+            groups.append(_group("事后归纳 · " + title.strip(), ids, basis=basis.strip()))
+            assigned.update(ids)
+    for cid, candidate in candidates.items():
+        if cid in assigned:
+            continue
+        if cid.startswith("freeze-"):
+            groups.append(_group("冻结基线", [cid], baseline=True))
+            continue
+        # A different version may share the wording. Keep these separate until
+        # the report explicitly groups them.
+        decisions = [row["decision"] for row in candidate["bench_results"] if row.get("decision")]
+        hypotheses = dict.fromkeys(d.get("hypothesis") for d in decisions if d.get("hypothesis"))
+        if hypotheses:
+            origins = {d.get("origin", "unknown") for d in decisions}
+            groups.append(_group("探索记录 · " + next(iter(hypotheses)), [cid], basis="\n".join(hypotheses),
+                                 origin=next(iter(origins)) if len(origins) == 1 else "unknown"))
+    return groups
+
+
+def _link(parents, child, parent):
+    """Keep a DAG when merging source versions or grouping multiple versions."""
+    pending = [parent]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if item == child:
+            return False
+        if item not in seen:
+            seen.add(item)
+            pending.extend(parents[item])
+    parents[child].add(parent)
+    return True
+
+
+def project_strategy_report(candidates, store, report=None):
+    groups = _groups(candidates, report)
+    owners = {cid: node for node in groups for cid in node["candidate_ids"]}
+    evaluated = defaultdict(set)
+    for cid, candidate in candidates.items():
+        for row in candidate["bench_results"]:
+            if row.get("evaluation_id"):
+                evaluated[row["evaluation_id"]].add(cid)
+        if cid in owners:
+            candidate["search_node_id"] = owners[cid]["id"]
+
+    code_parents, strategy_parents = defaultdict(set), defaultdict(set)
+    parent_reasons = defaultdict(dict)
+    for cid, candidate in candidates.items():
+        for batch in candidate["bench_results"]:
+            ids = batch.get("parents")
+            if not isinstance(ids, (tuple, list)):
+                continue
+            for eid in ids:
+                matched = evaluated.get(eid, ()) if isinstance(eid, str) else ()
+                if len(matched) != 1:
+                    continue
+                parent = next(iter(matched))
+                if parent in code_parents[cid] or not _link(code_parents, cid, parent):
+                    continue
+                store.add_edge(source=parent, target=cid, edge_type="code_from",
+                               reason=f"探索时显式引用评测 {eid}",
+                               event_id=f"oh:whitebox:code:{parent}->{cid}", ts_unknown=True)
+                node, source = owners.get(cid), owners.get(parent)
+                decision = batch.get("decision") or {}
+                if (node and source and node != source and node["origin"] != "independent"
+                        and decision.get("origin") != "independent"
+                        and _link(strategy_parents, node["id"], source["id"])):
+                    parent_reasons[node["id"]].setdefault(source["id"], f"由候选 {cid} 引用的评测 {eid} 推导")
+        candidate["parents"] = sorted(code_parents[cid])
+    for node in groups:
+        node["parents"] = sorted(strategy_parents[node["id"]])
+        node["parent"] = next(iter(node["parents"]), None)
+        node["parent_reasons"] = parent_reasons[node["id"]]
+    return groups
