@@ -3,6 +3,7 @@ function renderHeader() {
   const meta = DAG.meta || {};
   const titleEl = document.getElementById('trace-title');
   const titleTxt = meta.title || meta.trace_id || 'Agent Tracing';
+  document.title = `${titleTxt} — ${viewerText('优化追踪', 'Optimization trace')}`;
   const targetTxt = [meta.operator, meta.target].filter(Boolean).join(' · ');
   titleEl.textContent = titleTxt;
   titleEl.title = targetTxt ? `${titleTxt} (${targetTxt})` : titleTxt;
@@ -22,7 +23,7 @@ function renderHeader() {
   const countsEl = document.getElementById('meta-counts');
   const htl = harnessTimelineData();
   if (DAG.status && DAG.operator_harness) {
-    countsEl.textContent = '追踪已开启';
+    countsEl.textContent = viewerText('追踪已开启', 'Tracing active');
     countsEl.title = '';
   } else if (htl && htl.summary && htl.runs.length) {
     const sm = htl.summary;
@@ -43,8 +44,8 @@ function renderHeader() {
     tipLines.push(covTxt);
     if (!sm.timed_run_count) {
       const observedRuns = htl.runs.filter(run => run.phase_spans?.length).length;
-      countsEl.textContent = observedRuns ? `${observedRuns} 个运行有阶段记录` :
-        `${htl.runs.length} 个任务 · 尚无完整调度计时${openPart}`;
+      countsEl.textContent = observedRuns ? viewerText(`${observedRuns} 个运行有阶段记录`, `${observedRuns} runs with recorded phases`) :
+        viewerText(`${htl.runs.length} 个任务 · 尚无完整调度计时${openPart}`, `${htl.runs.length} runs · no complete timing`);
     }
     countsEl.title = tipLines.join('\n');
   } else {
@@ -137,7 +138,7 @@ function renderHeader() {
       bestEl.title = promTip.join('\n');
     } else {
       bestEl.style.display = meta.primary_metric ? 'inline-flex' : 'none';
-      bestEl.textContent = '暂无可排名结果 · ' + (meta.primary_metric || '');
+      bestEl.textContent = viewerText('暂无可排名结果', 'No rankable results') + ' · ' + (meta.primary_metric || '');
       bestEl.title = tips.join('\n');
     }
   } else if (DAG.best_attempt_id || DAG.selected_attempt_id || DAG.promoted_attempt_id) {
@@ -164,7 +165,7 @@ function renderHeader() {
     bestEl.title = '';
   } else {
     bestEl.style.display = meta.primary_metric ? 'inline-flex' : 'none';
-    bestEl.textContent = '暂无可排名结果 · ' + (meta.primary_metric || '');
+    bestEl.textContent = viewerText('暂无可排名结果', 'No rankable results') + ' · ' + (meta.primary_metric || '');
     bestEl.title = '';
   }
 
@@ -230,7 +231,8 @@ function renderOhBar() {
     btnBest.style.display = state.view === 'dag' ? '' : 'none';
     const hasBest = hasBestHighlightTarget();
     btnBest.disabled = !hasBest;
-    btnBest.title = hasBest ? '高亮最优候选及其上游血缘路径' : '当前尚无可高亮的最优路径';
+    btnBest.title = hasBest ? viewerText('高亮最优候选及其上游血缘路径', 'Highlight the best candidate and its lineage') :
+      viewerText('当前尚无可高亮的最优路径', 'No best path to highlight');
     if (!hasBest && state.highlightBest) {
       state.highlightBest = false;
       btnBest.classList.remove('active');
@@ -254,10 +256,10 @@ function renderOhBar() {
     if (isHarnessDag) {
       const hasPivot = (DAG.edges || []).some(e => e.type === 'pivoted_from');
       leg.innerHTML =
-        '<div class="legend-item"><span class="legend-line" style="background:#14b8a6"></span>策略分支</div>' +
-        '<div class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span><span class="legend-line" style="background:#3b82f6"></span>代码继承 (code_from)</div>' +
-        (hasPivot ? '<div class="legend-item"><span class="legend-line dashed-red"></span>失败转向 (pivoted_from)</div>' : '') +
-        '<div class="legend-item">点外框看策略 · 点子卡高亮血缘与代码 Diff · 点空白取消</div>';
+        `<div class="legend-item"><span class="legend-line" style="background:#14b8a6"></span>${viewerText('策略分支', 'Strategy branch')}</div>` +
+        `<div class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span><span class="legend-line" style="background:#3b82f6"></span>${viewerText('代码继承', 'Code lineage')} (code_from)</div>` +
+        (hasPivot ? `<div class="legend-item"><span class="legend-line dashed-red"></span>${viewerText('失败转向', 'Pivot after failure')} (pivoted_from)</div>` : '') +
+        `<div class="legend-item">${viewerText('点策略标题看完整思路 · 点候选看代码 Diff', 'Select a strategy title for the full idea or a candidate for its code diff')}</div>`;
     } else {
       leg.innerHTML =
         '<div class="legend-item"><span class="legend-line" style="background:#3b82f6"></span>code_from（实线=代码继承）</div>' +
@@ -277,7 +279,9 @@ function renderOhBar() {
   if (tabMatrix) {
     const native = oh?.tilelang_measurements;
     tabMatrix.style.display = mxGroups.length || native?.rows?.length || native?.rooflines?.length ? '' : 'none';
-    tabMatrix.textContent = mxGroups.length > 1 ? `对照表 (${mxGroups.length})` : '对照表';
+    const label = viewerText('对照表', 'Comparison');
+    tabMatrix.textContent = mxGroups.length > 1 ? `${label} (${mxGroups.length})` : label;
+    tabMatrix.title = viewerText('同口径对照表', 'Compare under the same evaluation conditions');
   }
 
   const syncSlot = document.getElementById('oh-sync-slot');
@@ -323,7 +327,7 @@ function renderOhBar() {
             : (syncIssueWarn ? (syncIssueWarn.message || syncIssueWarn.kind) : `同步异常 (${proj.sync_status})`)));
       syncSlot.innerHTML = `<button type="button" class="oh-chip danger" data-open-warnings="1" title="${esc(syncDetailLines.join('\n'))}">⚠ ${esc(issueTxt)}</button>`;
     } else {
-      syncSlot.innerHTML = `<span class="oh-chip ok" title="${esc(syncDetailLines.join('\n'))}">✓ 已同步</span>`;
+      syncSlot.innerHTML = `<span class="oh-chip ok" title="${esc(syncDetailLines.join('\n'))}">✓ ${viewerText('已同步', 'Synced')}</span>`;
     }
   }
   if (warnSlot) {
@@ -332,13 +336,14 @@ function renderOhBar() {
       : '';
   }
   if (metaSlot) {
+    const count = (DAG.attempts || []).length;
     const metaTip = [
       `策略 ${snodes.length} · 候选 ${(DAG.attempts || []).length}${sruns.length ? ' · 独立任务 ' + sruns.length : ''}`,
       `经验记录: Hot ${hotCount} · Cooled ${cooledCount}`,
       ...syncDetailLines,
     ].join('\n');
     metaSlot.innerHTML = `
-      <span class="summary-text" style="color:var(--muted)" title="${esc(metaTip)}">${snodes.length} 策略 · ${(DAG.attempts || []).length} 候选</span>
+      <span class="summary-text" style="color:var(--muted)" title="${esc(metaTip)}">${viewerText(`${snodes.length} 策略 · ${count} 候选`, `${snodes.length} strategies · ${count} candidates`)}</span>
       ${proj.current_node ? `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(proj.current_node)}" title="聚焦到当前活跃策略 ${esc(proj.current_node)}">当前策略 ${esc(proj.current_node)} ↗</button>` : ''}`;
   }
 }
@@ -415,7 +420,8 @@ function focusCanvasTarget(kind, id) {
   const cardW = p.w || NODE_W;
   const cardH = p.h || NODE_H;
   const targetScale = Math.max(state.scale, 1.0);
-  state.scale = Math.min(1.4, targetScale);
+  const fitScale = kind === 'strategy' ? Math.max(0.05, (vw - 24) / cardW) : Infinity;
+  state.scale = Math.min(1.4, targetScale, fitScale);
   state.tx = vw / 2 - (p.x + cardW / 2) * state.scale;
   state.ty = vh / 2 - (p.y + cardH / 2) * state.scale;
   applyTransform();
@@ -816,7 +822,7 @@ document.getElementById('nodes-layer').addEventListener('click', e => {
   }
   const stratCard = e.target.closest('[data-strategy-id]');
   if (stratCard) {
-    selectStrategy(stratCard.getAttribute('data-strategy-id'), false);
+    selectStrategy(stratCard.getAttribute('data-strategy-id'), Boolean(e.target.closest('.strategy-title-button')));
   }
 });
 document.getElementById('nodes-layer').addEventListener('dblclick', e => {
@@ -1106,6 +1112,24 @@ function renderAll() {
   if (state.view === 'matrix') renderMatrix();
 }
 
+const viewerLabels = new Map(Array.from(document.querySelectorAll('[data-en]'), el => [el, el.textContent]));
+
+function updateViewerLanguage() {
+  document.documentElement.lang = state.language;
+  document.querySelector('header nav').setAttribute('aria-label', viewerText('视图切换', 'Report views'));
+  document.getElementById('knowledge-column').setAttribute('aria-label', viewerText('知识卡片', 'Knowledge cards'));
+  document.getElementById('viewer-language').value = state.language;
+  for (const [el, zh] of viewerLabels) el.textContent = viewerText(zh, el.dataset.en);
+  updateThemeButton();
+}
+
+function setViewerLanguage(language) {
+  state.language = language === 'en' ? 'en' : 'zh-CN';
+  try { localStorage.setItem('agent-tracing.language', state.language); } catch (_) {}
+  updateViewerLanguage();
+  renderAll();
+}
+
 function defaultSelectedAttemptId() {
   const attempts = DAG.attempts || [];
   if (!attempts.length) return null;
@@ -1136,6 +1160,10 @@ if (ohData()) {
     state.selection = { kind: 'attempt', id: defId };
   }
 }
+try {
+  if (localStorage.getItem('agent-tracing.language') === 'en') state.language = 'en';
+} catch (_) {}
+updateViewerLanguage();
 renderAll();
 routeMaterials();
 function initialViewport() {
@@ -1200,8 +1228,9 @@ if (LIVE_API) {
 
 function updateThemeButton() {
   const button = document.getElementById('theme-toggle');
-  const label = document.documentElement.dataset.theme === 'light' ? '切换 Dark V2' : '切换白日主题';
-  button.title = (document.documentElement.dataset.theme === 'light' ? '白日模式' : 'Dark V2') + ' · ' + label;
+  const light = document.documentElement.dataset.theme === 'light';
+  const label = light ? viewerText('切换 Dark V2', 'Switch to Dark V2') : viewerText('切换白日主题', 'Switch to light theme');
+  button.title = (light ? viewerText('白日模式', 'Light theme') : 'Dark V2') + ' · ' + label;
   button.setAttribute('aria-label', label);
 }
 function toggleViewerTheme() {
@@ -1210,6 +1239,4 @@ function toggleViewerTheme() {
   try { localStorage.setItem('agent-tracing.theme', root.dataset.theme); } catch (_) {}
   updateThemeButton();
 }
-updateThemeButton();
-
 if (location.hash === '#timeline') switchView('timeline');

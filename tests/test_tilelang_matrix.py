@@ -28,22 +28,29 @@ def test_native_matrix_shows_checkpoints_failures_scope_and_roofline(tmp_path):
     first, second = data["rows"]
     assert first["case_status"] == {"left":"measured","right":"failed","tail":"unknown"} and not first["complete"]
     assert second["case_status"] == {"left":"failed","right":"not_requested"}
-    asset = Path(__file__).resolve().parents[1] / "harness_tracer/viewer/assets/js/matrix.js"
+    assets = Path(__file__).resolve().parents[1] / "harness_tracer/viewer/assets/js"
     # Exercise the bundled renderer against the actual sync payload without a browser or device.
-    js = asset.read_text() + """
-const esc=String, fmtVal=String;
+    js = "const LIVE_API = null;\n" + (assets / "state.js").read_text() + (assets / "matrix.js").read_text() + """
 const report=JSON.parse(require('fs').readFileSync(0));
 const [first, second]=report.tilelang_measurements.rows;
 const id='bench-example';
 first.candidate_id=second.candidate_id=id;
 report.candidates[id]={bench_results:[{run:'lookup'}], search_node_id:'N-example'};
-report.strategy_nodes=[{id:'N-example',title:'FP8 lookup'}];
-console.log(renderTilelangMeasurements(report.tilelang_measurements, report));
+const strategy = {id:'N-example',title:'FP8 查表',summary:'用查表替代解码。',
+  translations:{en:{title:'FP8 lookup',summary:'Replace decoding with a lookup.'}}};
+report.strategy_nodes=[strategy];
+if (strategyText(strategy).summary !== '用查表替代解码。') throw new Error('Expected Chinese by default');
+const chinese = renderTilelangMeasurements(report.tilelang_measurements, report);
+state.language = 'en';
+if (strategyText(strategy).summary !== 'Replace decoding with a lookup.') throw new Error('Expected translated summary');
+if (strategyText({id:'N-old',hypothesis:'Original hypothesis'}).summary !== 'Original hypothesis') throw new Error('Expected legacy hypothesis fallback');
+console.log(JSON.stringify([chinese, renderTilelangMeasurements(report.tilelang_measurements, report)]));
 """
-    out = subprocess.run(["node", "-e", js], input=json.dumps(dag), text=True, capture_output=True, check=True).stdout
+    out, english = json.loads(subprocess.run(["node", "-e", js], input=json.dumps(dag), text=True, capture_output=True, check=True).stdout)
     for word in ("已测", "未知", "失败", "未请求", "3.5 ms", "目录上限", "实测上限", "calibration.json", "<polyline", "<circle", "<ellipse", "缺少输入依据 ops", "GFLOP/s · 结束状态未知"):
         assert word in out
-    assert 'data-jump-attempt="bench-example"' in out and '>lookup</button>' in out and "FP8 lookup" in out
+    assert 'data-jump-attempt="bench-example"' in out and '>lookup</button>' in out and "FP8 查表" in out
+    assert "FP8 lookup" in english and "Candidate version" in english
 
 
 def test_managed_candidate_without_registered_run_binds_once_by_full_source(tmp_path):

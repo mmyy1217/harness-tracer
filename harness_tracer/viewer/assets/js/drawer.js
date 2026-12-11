@@ -360,14 +360,16 @@ function renderStrategyDrawer(sn) {
   if (resizer) resizer.classList.remove('hidden');
   drawer.style.width = state.drawerWidth + 'px';
 
-  document.getElementById('drawer-title').textContent = `${sn.id}: ${sn.title || sn.hypothesis || sn.id}`;
+  const copy = strategyText(sn);
+  document.getElementById('drawer-title').textContent = copy.title;
   const stEl = document.getElementById('drawer-status');
   if (stEl) {
-    stEl.textContent = sn.status || 'open';
+    stEl.textContent = harnessCandidateStatus(sn.status || 'open');
     stEl.className = `status-badge ${statusClass(sn.status || 'open')}`;
   }
   const subParts = [
-    sn.parent ? `parent: ${sn.parent}` : 'root search_node',
+    sn.id,
+    sn.posthoc ? viewerText('事后归纳', 'Post-run interpretation') : null,
     sn.mechanism_id ? `mechanism_id: ${sn.mechanism_id}` : null,
     sn.is_current ? 'current_node' : null,
   ].filter(Boolean);
@@ -399,20 +401,24 @@ function renderStrategyDrawer(sn) {
       ${plan.drift_status && plan.drift_status !== 'ok' ? `<div class="oh-warn-box">⚠ search-plan@1 漂移（${esc(fmtShortIso(plan.checked_at))}）：${esc(plan.drift_error || '')}</div>` : ''}
     </div>` : '';
   const selReasons = (sn.select_reasons || []).map(sr => `<div class="item-meta">· ${esc(sr.reason)}${sr.at ? ' (' + esc(fmtShortIso(sr.at)) + ')' : ''}</div>`).join('');
-  const sourceLabel = ({independent:'独立提出', derived:'派生策略', referenced:'参考资料', unknown:'来源未知'})[sn.origin] || '来源未知';
+  const origins = {independent: viewerText('独立提出', 'Independent idea'), derived: viewerText('派生策略', 'Derived strategy'),
+    referenced: viewerText('参考资料', 'Reference material')};
+  const sourceLabel = origins[sn.origin] || viewerText('来源未知', 'Unknown source');
   const facts = [
-    ['策略假设', esc(sn.hypothesis)],
-    ['策略来源', sn.is_baseline ? '' : esc(sourceLabel)],
-    ['预期改善', esc(sn.expected_effect || sn.plan?.expected)],
-    ['结论', esc(sn.conclusion)],
-    ['范围', esc(sn.scope)],
-    ['状态原因', esc(sn.status_reason)],
+    [viewerText('优化思路', 'Optimization idea'), esc(copy.summary || (sn.is_baseline ? '' : viewerText('未记录', 'Not recorded')))],
+    [viewerText('依据', 'Evidence'), copy.basis === copy.summary ? '' : esc(copy.basis)],
+    [viewerText('原始假设', 'Recorded hypothesis'), !sn.posthoc && !sn.is_baseline && sn.hypothesis !== copy.summary ? esc(sn.hypothesis) : ''],
+    [viewerText('策略来源', 'Strategy origin'), sn.is_baseline ? '' : esc(sourceLabel)],
+    [viewerText('预期改善', 'Expected effect'), esc(sn.expected_effect || sn.plan?.expected)],
+    [viewerText('结论', 'Conclusion'), esc(sn.conclusion)],
+    [viewerText('范围', 'Scope'), esc(sn.scope)],
+    [viewerText('状态原因', 'Status reason'), esc(sn.status_reason)],
   ];
   html += `<div class="section">
-    <div class="section-title"><span>策略详情</span>${(sn.parents || [sn.parent]).filter(Boolean).map(id => `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(id)}">↑ ${esc(id)}</button>`).join(' ')}</div>
+    <div class="section-title"><span>${viewerText('策略详情', 'Strategy details')}</span>${(sn.parents || [sn.parent]).filter(Boolean).map(id => `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(id)}">↑ ${esc(id)}</button>`).join(' ')}</div>
     ${reportFieldTable(facts)}
     <div class="oh-kv-grid">
-      ${!sn.is_baseline && sn.origin !== 'independent' && !(sn.references || []).length ? '<div class="item-meta">未登记来源引用。</div>' : ''}
+      ${!sn.is_baseline && sn.origin !== 'independent' && !(sn.references || []).length ? `<div class="item-meta">${viewerText('未登记来源引用。', 'No source references recorded.')}</div>` : ''}
       ${(sn.references || []).map(ref => {
         const label = ref.source || ref.card || ref.read_id || '';
         const loc = /^https?:\/\//i.test(String(ref.source || '')) ?
@@ -434,14 +440,14 @@ function renderStrategyDrawer(sn) {
     const version = candidateVersionLabel(cid, oh);
     const versionHtml = a ? `<button type="button" class="mx-version-link" data-jump-attempt="${esc(cid)}">${esc(version)}</button>` : esc(version);
     const grpMetrics = renderHarnessCandidateGroupMetricsHtml(cid, oh);
-    const status = DAG.promoted_attempt_id === cid ? '已晋升' : recordedBenchStatus(ohC) || harnessCandidateStatus(a?.status || 'unknown');
+    const status = DAG.promoted_attempt_id === cid ? viewerText('已晋升', 'Promoted') : recordedBenchStatus(ohC) || harnessCandidateStatus(a?.status || 'unknown');
     return `<tr><th scope="row">${versionHtml}${version !== cid ? `<code class="mx-version-id">${esc(cid)}</code>` : ''}</th>
       <td>${parentId ? esc(candidateVersionLabel(parentId, oh)) : '—'}</td><td>${esc(status)}${grpMetrics}</td></tr>`;
   }).join('');
   html += `<div class="section">
-    <div class="section-title"><span>候选版本</span><span>${cids.length}</span></div>
-    ${candRows ? '<div class="report-table-scroll"><table class="mx-table"><thead><tr><th scope="col">版本</th><th scope="col">沿用版本</th><th scope="col">评测状态</th></tr></thead><tbody>' +
-      candRows + '</tbody></table></div>' : '<div class="item-meta">尚无候选版本。</div>'}
+    <div class="section-title"><span>${viewerText('候选版本', 'Candidate versions')}</span><span>${cids.length}</span></div>
+    ${candRows ? `<div class="report-table-scroll"><table class="mx-table"><thead><tr><th scope="col">${viewerText('版本', 'Version')}</th><th scope="col">${viewerText('沿用版本', 'Parent version')}</th><th scope="col">${viewerText('评测状态', 'Evaluation status')}</th></tr></thead><tbody>${candRows}</tbody></table></div>` :
+      `<div class="item-meta">${viewerText('尚无候选版本。', 'No candidate versions yet.')}</div>`}
   </div>`;
 
   // 3. All Runs (`runs`) belonging to this search_node (no invented "独立 Run" split!)
@@ -481,9 +487,9 @@ function renderStrategyDrawer(sn) {
     </div>`;
   }
   if (!hids.length && !ckeys.length && !nodeRuns.length) {
-    html += '<div style="font-size:11.5px;color:var(--muted);padding:2px 4px">该节点暂无关联 runs 或 hot / cooled 知识记录。</div>';
+    html += `<div class="item-meta">${viewerText('暂无关联运行或知识记录。', 'No linked runs or knowledge records.')}</div>`;
   } else if (!hids.length && !ckeys.length) {
-    html += '<div style="font-size:11.5px;color:var(--muted);padding:2px 4px">该节点暂无关联 hot / cooled 知识记录。</div>';
+    html += `<div class="item-meta">${viewerText('暂无关联知识记录。', 'No linked knowledge records.')}</div>`;
   }
 
   body.innerHTML = html;

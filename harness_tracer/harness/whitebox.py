@@ -9,6 +9,36 @@ def _group(title, candidates, *, basis="", baseline=False, origin="unknown"):
                 parent=None, parents=[], is_baseline=baseline, origin=origin, status="open")
 
 
+def _strategy_translations(translations):
+    if not isinstance(translations, dict):
+        raise ValueError("strategy translations must be an object")
+    cleaned = {}
+    for locale, fields in translations.items():
+        if locale not in ("zh-CN", "en") or not isinstance(fields, dict):
+            raise ValueError("strategy translations must use zh-CN or en")
+        localized = {}
+        for key in ("title", "summary", "basis"):
+            if key in fields:
+                value = fields[key]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"strategy translation {locale}.{key} must be nonempty text")
+                localized[key] = value.strip()
+        if localized:
+            cleaned[locale] = localized
+    return cleaned
+
+
+def localize_registered_strategies(nodes, report):
+    translations = report.get("node_translations")
+    if not isinstance(translations, dict):
+        raise ValueError("registered strategy report needs a node_translations object")
+    by_id = {node["id"]: node for node in nodes}
+    for node_id, copy in translations.items():
+        if node_id not in by_id:
+            raise ValueError(f"strategy translation references unknown node {node_id}")
+        by_id[node_id]["translations"] = _strategy_translations(copy)
+
+
 def _groups(candidates, report):
     assigned = set()
     groups = []
@@ -29,7 +59,16 @@ def _groups(candidates, report):
                        for cid in ids for row in candidates[cid]["bench_results"] if row.get("decision")}
             has_decisions = all(any(row.get("decision") for row in candidates[cid]["bench_results"]) for cid in ids)
             origin = next(iter(origins)) if len(origins) == 1 and has_decisions else "unknown"
-            groups.append(_group("事后归纳 · " + title.strip(), ids, basis=basis.strip(), origin=origin))
+            summary = entry.get("summary", "")
+            if not isinstance(summary, str):
+                raise ValueError("strategy summary must be text")
+            recorded = (row["decision"].get("hypothesis") for cid in ids
+                        for row in candidates[cid]["bench_results"] if row.get("decision"))
+            hypotheses = {text.strip() for text in recorded if isinstance(text, str) and text.strip()}
+            group = _group("事后归纳 · " + title.strip(), ids, basis=basis.strip(), origin=origin)
+            group.update(summary=summary.strip() or (next(iter(hypotheses)) if len(hypotheses) == 1 else basis.strip()),
+                         translations=_strategy_translations(entry.get("translations", {})), posthoc=True)
+            groups.append(group)
             assigned.update(ids)
     for cid, candidate in candidates.items():
         if cid in assigned:

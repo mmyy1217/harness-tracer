@@ -1,5 +1,6 @@
 const state = {
   view: 'dag',
+  language: 'zh-CN',
   selection: { kind: null, id: null },
   drawerTab: 'flow',
   highlightBest: false,
@@ -49,6 +50,23 @@ const state = {
   liveEnabled: Boolean(LIVE_API),
   liveDisconnected: false,
 };
+
+function viewerText(zh, en) {
+  return state.language === 'en' ? en : zh;
+}
+
+function strategyText(node) {
+  if (node.is_baseline && (!node.hypothesis || node.hypothesis === '冻结基线')) {
+    return {title: viewerText('冻结基线', 'Frozen baseline'), summary: '', basis: ''};
+  }
+  const copy = node.translations?.[state.language] || {};
+  const title = String(copy.title || viewerText(node.display_caption, '') || node.title || node.display_caption || node.hypothesis || node.id);
+  return {
+    title: title.replace(/^(?:事后归纳|探索记录) · /, ''),
+    summary: copy.summary || node.summary || node.hypothesis || '',
+    basis: copy.basis || (node.posthoc ? node.hypothesis : '') || '',
+  };
+}
 
 const NODE_W = 256;
 const COMPOUND_W = 316;
@@ -407,6 +425,11 @@ function computeHighlightSet(edges) {
 
 
 function harnessCandidateStatus(status) {
+  if (state.language === 'en') {
+    return ({running:'Evaluation open', missing_run:'No evaluation record', awaiting_validation:'Awaiting validation',
+      producer_finished:'Finished', open:'Open', closed:'Closed', parked:'Parked', passed:'Passed', failed:'Failed',
+      pending:'Pending', registered:'Registered', regressed:'Performance target missed', promoted:'Promoted'})[status] || status;
+  }
   if (status === 'running') return '评测尚未收尾';
   if (status === 'missing_run') return '缺少评测记录';
   if (status === 'awaiting_validation') return '已登记 · 待验收';

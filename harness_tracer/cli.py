@@ -614,7 +614,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Path to .tilelang-harness/<project> or .workspace/<project>")
     sp.add_argument("--no-render", action="store_true", help="Sync events and watermark without rendering index.html")
     sp.add_argument("--whitebox", action="store_true", help="Reconstruct a strategy view from native evaluation records")
-    sp.add_argument("--strategy-report", type=Path, help="Optional post-run strategy groups for --whitebox")
+    sp.add_argument("--strategy-report", type=Path, help="Post-run strategy groups for --whitebox, or translations keyed by registered node ID")
 
     # check / guard / doctor / upgrade
     sp = sub.add_parser("check", parents=[common], help="Check trace quality, primary metrics, causal reasons, and handoff readiness")

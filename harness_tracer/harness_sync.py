@@ -75,7 +75,7 @@ from .harness.performance import measurement_matrix
 from .harness.projections import build_comparison_groups
 from .harness.native_activity import native_activity
 from .harness.tilelang_history import add_tilelang_bench_phases, collect_native_runs, knowledge_activity, native_project
-from .harness.whitebox import project_strategy_report
+from .harness.whitebox import localize_registered_strategies, project_strategy_report
 from .harness.timeline import extract_harness_timeline
 from .renderer import VIEWER_ASSETS_SIG, render_html, write_html_atomic
 from .store import TraceStore, atomic_write_json, sha256_file, utc_now
@@ -327,11 +327,11 @@ def sync_harness_project(
     resolved_project_dir, workspace_root = _resolve_workspace_root(project_dir)
     if whitebox and not native_project(resolved_project_dir):
         raise ValueError("white-box replay requires native histories without a registered strategy tree")
-    if strategy_report is not None and not whitebox:
-        raise ValueError("strategy report requires white-box replay")
-    posthoc = _read_json(strategy_report, "strategy report") if strategy_report is not None else None
-    if strategy_report is not None and not isinstance(posthoc, dict):
+    report = _read_json(strategy_report, "strategy report") if strategy_report is not None else None
+    if strategy_report is not None and not isinstance(report, dict):
         raise ValueError("strategy report must be a JSON object")
+    if report is not None and not whitebox and native_project(resolved_project_dir):
+        raise ValueError("strategy report requires --whitebox or a registered strategy tree")
     suffix = "-whitebox" if whitebox else ""
     eff_trace_id = trace_id or f"harness-{resolved_project_dir.name}{suffix}"
     if store is None:
@@ -356,7 +356,7 @@ def sync_harness_project(
             eff_trace_id=eff_trace_id,
             render=render,
             whitebox=whitebox,
-            strategy_report=posthoc,
+            strategy_report=report,
         )
 
 
@@ -2153,6 +2153,8 @@ def _sync_harness_project_locked(
                         light=light, whitebox=whitebox)
     if whitebox:
         strategy_nodes_out = project_strategy_report(candidates_view, trace_store, strategy_report)
+    elif strategy_report is not None:
+        localize_registered_strategies(strategy_nodes_out, strategy_report)
     after_events = trace_store.load_events()
     added_events = len(after_events) - before_count
 

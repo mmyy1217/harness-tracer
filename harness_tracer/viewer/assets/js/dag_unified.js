@@ -483,7 +483,7 @@ function renderCandidateSubCardHtml(att, model, hl) {
     ? '<span class="pill" style="background:rgba(59,130,246,.22);color:var(--day-blue, #93c5fd);border-color:rgba(59,130,246,.5);font-size:10px;padding:0 5px">当前交付</span>'
     : '';
   const diagTag = isDiagOnly
-    ? '<span class="pill" style="background:rgba(245,158,11,.16);color:var(--day-amber, #fde68a);border-color:rgba(245,158,11,.42);font-size:10px;padding:0 5px">仅诊断</span>'
+    ? `<span class="pill" style="background:rgba(245,158,11,.16);color:var(--day-amber, #fde68a);border-color:rgba(245,158,11,.42);font-size:10px;padding:0 5px">${viewerText('仅诊断', 'Diagnostic')}</span>`
     : '';
   const blkTag = hasBlocked
     ? '<span class="pill" style="background:rgba(249,115,22,.2);color:var(--day-orange, #fdba74);border-color:rgba(249,115,22,.45);font-size:10px;padding:0 5px">阻塞</span>'
@@ -559,7 +559,7 @@ function renderCandidateSubCardHtml(att, model, hl) {
 
   const accuracyPassed = candEntries.length > 0 && candEntries.every(({ entry }) => entry.accuracy_status === 'passed');
   const stBadgeCls = (isDiagOnly && st === 'passed') ? 'st-diagnostic' : statusClass(st);
-  const stBadgeTxt = (isDiagOnly && st === 'passed') ? '通过（诊断）' : harnessCandidateStatus(st);
+  const stBadgeTxt = (isDiagOnly && st === 'passed') ? viewerText('通过（诊断）', 'Passed (diagnostic)') : harnessCandidateStatus(st);
   const oh = ohData() || {};
   const candidate = (oh.candidates || {})[att.id] || {};
   const versionLabel = candidateVersionLabel(att.id, oh);
@@ -880,20 +880,27 @@ function renderUnifiedHarnessDag() {
     ].filter(Boolean).join(' ');
 
     const stratAttr = sn.synthetic ? '' : `data-strategy-id="${esc(sn.id)}"`;
-    const idLabel = sn.synthetic ? '未归属候选' : sn.id;
-    const title = String(sn.display_caption || sn.title || sn.hypothesis || idLabel);
+    const idLabel = sn.synthetic ? viewerText('未归属候选', 'Ungrouped candidates') : sn.id;
+    const copy = strategyText(sn);
+    const title = sn.synthetic ? idLabel : copy.title;
+    const showIdea = !sn.synthetic && (!sn.is_baseline || Boolean(copy.summary));
+    const idea = showIdea ? copy.summary || viewerText('未记录优化思路', 'Optimization idea unavailable') : '';
+    const heading = showIdea
+      ? `<button type="button" class="strategy-title-button" title="${esc(title)} · ${esc(idLabel)}">${esc(title)}</button>`
+      : esc(title);
     const statusHtml = `<span class="status-badge ${statusClass(sn.status || 'open')}">${esc(harnessCandidateStatus(sn.status || 'open'))}</span>`;
     const header = compactNative
-      ? (sn.is_baseline || (sn.synthetic && cands.length === 1) ? '' :
-        `<div class="node-title" title="${esc(title)} · ${esc(idLabel)}">${esc(title.replace(/^事后归纳 · /, ''))} ${curTag}${warnTag}${sn.status && sn.status !== 'open' ? statusHtml : ''}</div>`)
+      ? ((sn.is_baseline && !showIdea) || (sn.synthetic && cands.length === 1) ? '' :
+        `<div class="node-title">${heading} ${curTag}${warnTag}${sn.status && sn.status !== 'open' ? statusHtml : ''}</div>`)
       : `<div class="node-head">
         <span class="node-id" style="color:var(--day-teal, #5eead4)">${esc(idLabel)} ${esc(sn.optimization_category || '')} ${curTag}${warnTag}</span>
         ${statusHtml}
       </div>
-      <div class="node-title" title="${esc(sn.hypothesis || idLabel)}">${esc(title)}</div>`;
+      <div class="node-title">${heading}</div>`;
     const gutterStyle = gutterPad > 0 ? ` style="padding-left:${gutterPad}px"` : '';
     return `<div class="${cardCls}" style="left:${x}px;top:${y}px" ${stratAttr} data-compound-id="${esc(sn.id)}">
       ${header}
+      ${showIdea ? `<p class="strategy-explanation" title="${esc(idea)}">${esc(idea)}</p>` : ''}
       ${mechTag ? `<div class="metric-row" style="margin-bottom:5px">${mechTag}</div>` : ''}
       ${sn.scope ? `<div class="compound-scope" title="${esc(sn.scope)}">范围: ${esc(sn.scope)}</div>` : ''}
       <div class="compound-cands"${gutterStyle}>${candsHtml}</div>

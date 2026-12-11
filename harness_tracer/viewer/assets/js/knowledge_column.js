@@ -43,14 +43,19 @@ function knowledgeCards(oh) {
 let knowledgeFrame = 0;
 let columnCards = [];
 let columnSource;
+let columnLanguage;
 function renderKnowledgeColumn() {
   const column = document.getElementById('knowledge-column');
   const oh = ohData();
-  if (oh !== columnSource) {
+  if (oh !== columnSource || state.language !== columnLanguage) {
+    const openCards = oh === columnSource
+      ? new Set([...column.querySelectorAll('details[open]')].map(el => el.dataset.kbIndex)) : new Set();
     columnSource = oh;
+    columnLanguage = state.language;
     columnCards = knowledgeCards(oh || {});
-    column.innerHTML = '<h2>知识卡片</h2>' + columnCards.map((card, i) =>
-      `<details class="kb-card" data-kb-index="${i}"><summary><small>${[...card.kinds].map(k => ({use:'引用', read:'读取', create:'生成'})[k]).join(' · ')}</small>${esc(card.title)}</summary>
+    const labels = {use: viewerText('引用', 'Cited'), read: viewerText('读取', 'Read'), create: viewerText('生成', 'Created')};
+    column.innerHTML = `<h2>${viewerText('知识卡片', 'Knowledge cards')}</h2>` + columnCards.map((card, i) =>
+      `<details class="kb-card" data-kb-index="${i}"${openCards.has(String(i)) ? ' open' : ''}><summary><small>${[...card.kinds].map(k => labels[k]).join(' · ')}</small>${esc(card.title)}</summary>
       <div class="material-prose kb-prose">${card.links.filter(l => l.reason).map(l => '<div>' + esc(l.id) + ' · ' + esc(l.reason) + '</div>').join('')}${materialDoc(String(card.body || ''), {path:card.key}, oh.materials || [])}</div></details>`).join('');
   }
   const hasCards = Boolean(columnCards.length);
@@ -58,7 +63,7 @@ function renderKnowledgeColumn() {
   if (btn) {
     btn.style.display = (state.view === 'dag' && hasCards) ? '' : 'none';
     btn.classList.toggle('active', Boolean(state.showKnowledge));
-    btn.textContent = state.showKnowledge ? '隐藏知识' : '显示知识';
+    btn.textContent = state.showKnowledge ? viewerText('隐藏知识', 'Hide knowledge') : viewerText('显示知识', 'Show knowledge');
   }
   column.hidden = state.view !== 'dag' || !hasCards || !state.showKnowledge;
   queueKnowledgeLines();

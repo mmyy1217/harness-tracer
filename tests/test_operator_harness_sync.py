@@ -444,6 +444,23 @@ def _build_harness_project(ws: Path, project_id: str = "topk", *, state_dir: str
     return proj_dir
 
 
+def test_registered_strategy_translations_preserve_the_tree(tmp_path: Path):
+    project = _build_harness_project(tmp_path)
+    tree = project / "search" / "tree.json"
+    original_tree = tree.read_bytes()
+    report = tmp_path / "strategies.json"
+    translations = {"zh-CN": {"title": "分块合并", "summary": "合并分块以减少数据搬运。"},
+                    "en": {"title": "Merge tiles", "summary": "Merge tiles to reduce data movement."}}
+    report.write_text(json.dumps({"node_translations": {"N0": translations}}))
+    rc, out, error = _run_cli(["--json", "sync-harness", "--project-dir", str(project),
+                              "--strategy-report", str(report)])
+    assert rc == 0, error
+    meta = Path(json.loads(out)["viewer_path"]).with_name("meta.json")
+    node = next(node for node in json.loads(meta.read_text())["operator_harness"]["strategy_nodes"] if node["id"] == "N0")
+    assert node["translations"] == translations
+    assert tree.read_bytes() == original_tree
+
+
 def test_sync_harness_three_step_golden_acceptance(tmp_path: Path):
     proj_dir = _build_harness_project(tmp_path, "topk")
     tree_path = proj_dir / "search" / "tree.json"

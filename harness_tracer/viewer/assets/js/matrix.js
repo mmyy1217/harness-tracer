@@ -1,11 +1,11 @@
 function candidateVersionLabel(id, oh, run) {
-  if (!id) return run || '未关联候选';
-  if (id.startsWith('freeze-')) return '冻结基线';
+  if (!id) return run || viewerText('未关联候选', 'Unlinked candidate');
+  if (id.startsWith('freeze-')) return viewerText('冻结基线', 'Frozen baseline');
   if (!id.startsWith('bench-')) return id;
   const results = oh?.candidates?.[id]?.bench_results || [];
   const originRun = (results.find(row => row.decision) || results[0])?.run || run;
-  if (originRun === 'aa') return 'A/A 对照';
-  if (originRun === 'torch-reference') return 'PyTorch 标杆';
+  if (originRun === 'aa') return viewerText('A/A 对照', 'A/A control');
+  if (originRun === 'torch-reference') return viewerText('PyTorch 标杆', 'PyTorch reference');
   return originRun || id;
 }
 
@@ -13,7 +13,8 @@ function recordedBenchStatus(candidate) {
   const cases = (candidate?.bench_results || []).flatMap(result => Object.values(result.case_results || {}));
   const measured = cases.some(item => item?.candidate_ms?.length || item?.samples_ms?.length);
   const failed = cases.some(item => item?.accuracy === false);
-  return measured ? (failed ? '已测 · 有精度失败' : '已测') : failed ? '精度失败' : '';
+  return measured ? (failed ? viewerText('已测 · 有精度失败', 'Measured · accuracy failures') : viewerText('已测', 'Measured')) :
+    failed ? viewerText('精度失败', 'Accuracy failed') : '';
 }
 
 function reportFieldTable(rows) {
@@ -35,7 +36,7 @@ function renderMatrix() {
   const groups = (oh && Array.isArray(oh.comparison_groups)) ? oh.comparison_groups : [];
   const native = renderTilelangMeasurements(oh?.tilelang_measurements, oh);
   if (!groups.length) {
-    el.innerHTML = native || '<div class="empty-state">暂无带比较契约的候选评测数据。</div>';
+    el.innerHTML = native || `<div class="empty-state">${viewerText('暂无带比较契约的候选评测数据。', 'No comparable candidate evaluations.')}</div>`;
     return;
   }
 
@@ -263,11 +264,13 @@ function renderRooflineEvidence(response, row) {
 
 function renderTilelangMeasurements(data, oh) {
   if (!data?.rows?.length && !data?.rooflines?.length) return '';
-  const status = {measured:'已测', not_requested:'未请求', not_measured:'未计时', failed:'失败',
-    interrupted:'中断', unknown:'未知', no_measurement_record:'未见测量记录'};
+  const status = viewerText({measured:'已测', not_requested:'未请求', not_measured:'未计时', failed:'失败',
+    interrupted:'中断', unknown:'未知', no_measurement_record:'未见测量记录'},
+  {measured:'Measured', not_requested:'Not requested', not_measured:'Untimed', failed:'Failed',
+    interrupted:'Interrupted', unknown:'Unknown', no_measurement_record:'No measurement record'});
   const groups = new Map();
   for (const row of data.rows || []) {
-    const group = row.generation || '基线代次未知';
+    const group = row.generation || viewerText('基线代次未知', 'Unknown baseline generation');
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(row);
   }
@@ -285,7 +288,7 @@ function renderTilelangMeasurements(data, oh) {
     const lines = sortedRows.map(row => {
       const values = Array.from(cases, name => {
         const m = row.cases?.[name] || {};
-        const state = status[row.case_status?.[name]] || '未知';
+        const state = status[row.case_status?.[name]] || status.unknown;
         const samples = m.candidate_ms || m.samples_ms;
         let median = null;
         if (Array.isArray(samples) && samples.length && samples.every(Number.isFinite)) {
@@ -293,25 +296,31 @@ function renderTilelangMeasurements(data, oh) {
           const half = Math.floor(sorted.length / 2);
           median = sorted.length % 2 ? sorted[half] : sorted[half-1]/2 + sorted[half]/2;
         }
-        const accuracy = m.accuracy === true ? '精度通过' : m.accuracy === false ? '精度失败' : '';
+        const accuracy = m.accuracy === true ? viewerText('精度通过', 'Accuracy passed') :
+          m.accuracy === false ? viewerText('精度失败', 'Accuracy failed') : '';
         const ratio = Number.isFinite(m.ratio) ? esc(fmtVal(m.ratio)) + '×' : '';
         const {roofline, ...metrics} = m;
         const main = median == null ? state : esc(fmtVal(median)) + ' ms';
         return '<td class="mx-number"><div class="mx-native-value" title="' + esc(state) + '">' + main + '</div>' +
           '<div class="mx-native-secondary">' + [ratio, accuracy].filter(Boolean).join(' · ') + '</div>' +
           (m.failure?.reason ? '<div class="mx-native-secondary">' + esc(m.failure.reason) + '</div>' : '') +
-          (Object.keys(metrics).length || roofline ? '<details class="mx-native-detail"><summary>用例指标</summary>' +
+          (Object.keys(metrics).length || roofline ? `<details class="mx-native-detail"><summary>${viewerText('用例指标', 'Case metrics')}</summary>` +
             measurementFields(metrics) + renderRooflineEvidence(roofline, row) + '</details>' : '') + '</td>';
       }).join('');
-      const eligibility = row.complete === false ? '结束状态未知' : row.official_comparison === true ? '正式评测' :
-        row.official_comparison === false ? '诊断评测' : row.evaluation_kind === 'freeze' ? '冻结基线' : '资格未知';
-      const detail = {评测:row.evaluation_id, 运行:row.run, 设备:row.device, 环境:row.environment,
-        计时方式:row.timing_mode, 对照基线:row.baseline_evaluation_id, 评测错误:row.error, 不可晋升原因:row.ineligible_reasons};
+      const eligibility = row.complete === false ? viewerText('结束状态未知', 'Completion unknown') :
+        row.official_comparison === true ? viewerText('正式评测', 'Official evaluation') :
+        row.official_comparison === false ? viewerText('诊断评测', 'Diagnostic evaluation') :
+        row.evaluation_kind === 'freeze' ? viewerText('冻结基线', 'Frozen baseline') : viewerText('资格未知', 'Eligibility unknown');
+      const detail = {[viewerText('评测', 'Evaluation')]:row.evaluation_id, [viewerText('运行', 'Run')]:row.run,
+        [viewerText('设备', 'Device')]:row.device, [viewerText('环境', 'Environment')]:row.environment,
+        [viewerText('计时方式', 'Timing mode')]:row.timing_mode, [viewerText('对照基线', 'Baseline')]:row.baseline_evaluation_id,
+        [viewerText('评测错误', 'Error')]:row.error, [viewerText('不可晋升原因', 'Ineligibility reasons')]:row.ineligible_reasons};
       const label = candidateVersionLabel(row.candidate_id, oh, row.run);
       const nodeId = oh?.candidates?.[row.candidate_id]?.search_node_id;
-      const strategy = oh?.strategy_nodes?.find(node => node.id === nodeId)?.title;
+      const node = oh?.strategy_nodes?.find(node => node.id === nodeId);
+      const strategy = node ? strategyText(node).title : '';
       const version = row.candidate_id && oh?.candidates?.[row.candidate_id]
-        ? '<button type="button" class="mx-version-link" data-jump-attempt="' + esc(row.candidate_id) + '" title="在演进图定位">' + esc(label) + '</button>'
+        ? `<button type="button" class="mx-version-link" data-jump-attempt="${esc(row.candidate_id)}" title="${viewerText('在演进图定位', 'Locate in DAG')}">${esc(label)}</button>`
         : esc(label);
       const ratios = Array.from(cases, name => row.cases?.[name]?.ratio);
       const combined = ratios.length && ratios.every(value => Number.isFinite(value) && value > 0)
@@ -320,13 +329,13 @@ function renderTilelangMeasurements(data, oh) {
         (strategy && strategy !== label ? '<div class="mx-native-secondary">' + esc(strategy) + '</div>' : '') +
         (row.candidate_id && row.candidate_id !== label ? '<code class="mx-version-id">' + esc(row.candidate_id) + '</code>' : '') +
         '</th><td>' + esc(row.run || '—') + '<div class="mx-native-secondary">' + eligibility + '</div>' +
-        (row.run ? '<details class="mx-native-detail"><summary>评测详情</summary>' + measurementFields(detail) + '</details>' : '') +
+        (row.run ? `<details class="mx-native-detail"><summary>${viewerText('评测详情', 'Evaluation details')}</summary>` + measurementFields(detail) + '</details>' : '') +
         '</td><td class="mx-number mx-native-value">' + combined + '</td>' + values + '</tr>';
     }).join('');
     return '<div class="mx-group"><div class="mx-group-head" title="' + esc(generation) +
-      '"><strong>候选性能对照</strong><span class="mx-native-secondary">延迟中位数 · × 为候选耗时 / 配对基线</span></div>' +
-      '<div class="mx-scroll"><table class="mx-table mx-native"><thead><tr><th scope="col">候选版本</th>' +
-      '<th scope="col">评测运行</th><th scope="col" class="mx-number">几何平均耗时比</th>'+heads+
+      `"><strong>${viewerText('候选性能对照', 'Candidate performance')}</strong><span class="mx-native-secondary">${viewerText('延迟中位数 · × 为候选耗时 / 配对基线', 'Median latency · × is candidate / paired baseline')}</span></div>` +
+      `<div class="mx-scroll"><table class="mx-table mx-native"><thead><tr><th scope="col">${viewerText('候选版本', 'Candidate version')}</th>` +
+      `<th scope="col">${viewerText('评测运行', 'Evaluation run')}</th><th scope="col" class="mx-number">${viewerText('几何平均耗时比', 'Geomean latency ratio')}</th>`+heads+
       '</tr></thead><tbody>'+lines+'</tbody></table></div></div>';
   });
   for (const call of data.rooflines || []) {

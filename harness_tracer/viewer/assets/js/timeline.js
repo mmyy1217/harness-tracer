@@ -54,13 +54,18 @@ const workerPhaseLabels = {
 };
 
 function phaseStatusLabel(status) {
-  return ({unobserved: '未观测到边界', end_unknown: '只有开始记录', failed: '失败', interrupted: '中断', completed: '完成'})[status] || status || '';
+  return viewerText({unobserved: '未观测到边界', end_unknown: '只有开始记录', failed: '失败', interrupted: '中断', completed: '完成'},
+    {unobserved: 'No observed boundaries', end_unknown: 'Start only', failed: 'Failed', interrupted: 'Interrupted', completed: 'Completed'})[status] || status || '';
 }
 
 function observedPhaseLabel(span) {
-  if (span.source === 'tilelang_bench' && span.phase === 'benchmark') return '成对测速';
+  if (span.source === 'tilelang_bench' && span.phase === 'benchmark') return viewerText('成对测速', 'Paired timing');
   const key = span.scope === 'guard' && span.phase === 'compile' ? 'guard_compile' : span.phase;
-  return workerPhaseLabels[key] || key;
+  const labels = viewerText(workerPhaseLabels, {guard_compile: 'Device JIT compile', setup: 'Load plan and modules', cleanup: 'Synchronize and release resources',
+    prepare: 'Prepare inputs and resources', compile: 'JIT compile', accuracy: 'Accuracy check', benchmark: 'Benchmark',
+    fallback: 'Fallback check', profile: 'Profiler', diagnostics: 'Diagnostics', transfer: 'Transfer', guard: 'Device guard',
+    analysis: 'Analysis', edit: 'Edit code', report: 'Report'});
+  return labels[key] || key;
 }
 
 function requestPurpose(run, job) {
@@ -321,7 +326,7 @@ function renderTimelineEngine(el, opts, config) {
       const untimedRowsHtml = rows.map(r => r.renderRow(null, '', 360)).join('');
       el.innerHTML = `<div class="tl-toolbar"><div class="tl-legend">${legendItems.join('')}</div><div class="tl-controls">${rightMetaHtml}</div></div>
         <div class="tl-scroll"><div class="tl-grid-wrap" style="width:${TL_SESSION_W + 360}px">
-          <div class="tl-ruler-row"><div class="tl-corner"><span>${esc(cornerLabel)}</span><span>耗时</span></div><div class="tl-ruler-track" style="width:360px"></div></div>
+          <div class="tl-ruler-row"><div class="tl-corner"><span>${esc(cornerLabel)}</span><span>${viewerText('耗时', 'Duration')}</span></div><div class="tl-ruler-track" style="width:360px"></div></div>
           ${untimedRowsHtml}
         </div>${bottomHtml ? `<div class="tl-bottom">${bottomHtml}</div>` : ''}</div>`;
       return;
@@ -496,17 +501,17 @@ function renderTimelineEngine(el, opts, config) {
     <div class="tl-controls">
       <span id="tl-playhead-status">${renderTimelinePlayheadStatusHtml()}</span>
       ${rightMetaHtml}
-      ${config.compactGaps ? `<span class="pill" title="在已记录的起止时刻之间，重叠活动只计一次">有记录 ${fmtDur(observedSec)} · 活动未知 ${fmtDur(Math.max(0, (maxMs - minMs) / 1000 - observedSec))}</span>` : ''}
-      <span class="pill" title="原始时间轴跨度">${esc(fmtClock(minMs))} → ${esc(fmtClock(maxMs))} (${fmtDur((maxMs - minMs) / 1000)})</span>
-      <button type="button" class="${compressGaps ? 'active' : ''}" data-tl-compress="1" aria-pressed="${compressGaps}">${compressGaps ? '展开完整时间轴' : '折叠空白时段'}</button>
-      <button type="button" data-tl-fit="1" title="重置缩放并适应窗口 (0)">适应视图</button>
+      ${config.compactGaps ? `<span class="pill" title="${viewerText('重叠的已记录活动只计一次', 'Overlapping recorded activity is counted once')}">${viewerText('有记录', 'Recorded')} ${fmtDur(observedSec)} · ${viewerText('活动未知', 'Unknown activity')} ${fmtDur(Math.max(0, (maxMs - minMs) / 1000 - observedSec))}</span>` : ''}
+      <span class="pill" title="${viewerText('原始时间轴跨度', 'Full timeline span')}">${esc(fmtClock(minMs))} → ${esc(fmtClock(maxMs))} (${fmtDur((maxMs - minMs) / 1000)})</span>
+      <button type="button" class="${compressGaps ? 'active' : ''}" data-tl-compress="1" aria-pressed="${compressGaps}">${compressGaps ? viewerText('展开完整时间轴', 'Expand full timeline') : viewerText('折叠空白时段', 'Collapse gaps')}</button>
+      <button type="button" data-tl-fit="1" title="${viewerText('重置缩放并适应窗口 (0)', 'Fit timeline to window (0)')}">${viewerText('适应视图', 'Fit timeline')}</button>
     </div>
     <div id="tl-slice-activities" class="tl-slice-activities" aria-label="截面活动" hidden></div>`;
 
   const gridInnerHtml = `
     <div class="tl-ruler-row">
       <div class="tl-corner"><span>${esc(cornerLabel)}</span><span>${config.wallClock ?
-        (rulerTicks.length ? '本地时间' : esc(fmtClock(minMs))) : '耗时'}</span></div>
+        (rulerTicks.length ? viewerText('本地时间', 'Local time') : esc(fmtClock(minMs))) : viewerText('耗时', 'Duration')}</span></div>
       <div class="tl-ruler-track" style="width:${trackW}px">${rulerHtml}</div>
     </div>
     ${rowsHtml}
@@ -794,11 +799,11 @@ function nativeActivityHtml(tl, separateBench, alignedSessions) {
       const detail = [Number.isFinite(a) ? fmtClock(a) : '开始时间未知', Number.isFinite(b) ? fmtClock(b) : '结束时间未知'].join(' → ');
       return '<tr><td>'+esc(label)+'</td><td style="width:45%"><div style="position:relative;height:12px"><i style="position:absolute;background:#487e89;height:100%;min-width:2px;left:'+pos(start)+';width:'+((end-start)*100/Math.max(1,hi-lo)).toFixed(3)+'%"></i></div></td><td>'+esc(detail)+'</td></tr>';
     }).join('');
-    const source = items.some(item => item.source === 'codex_exec') ? 'Codex 工具轨迹 · 启动器接收时间' : '活动时间线';
+    const source = items.some(item => item.source === 'codex_exec') ? viewerText('Codex 工具轨迹 · 启动器接收时间', 'Codex tools · launcher receipt time') : viewerText('活动时间线', 'Activity timeline');
     result += '<details open><summary>'+source+' · '+esc(domain)+'</summary><table><caption>'+esc(fmtClock(lo))+' → '+esc(fmtClock(hi))+'</caption><tbody>'+rows+'</tbody></table></details>';
   }
   const gaps = evidence.gaps || [];
-  if (gaps.length) result += '<details><summary>采集缺口（'+gaps.length+'）</summary>'+gaps.map(g =>
+  if (gaps.length) result += `<details><summary>${viewerText('采集缺口', 'Capture gaps')} (${gaps.length})</summary>`+gaps.map(g =>
     '<div>'+esc([g.run || g.source, g.message].filter(Boolean).join(' · '))+'</div>').join('')+'</details>';
   return result;
 }
@@ -832,15 +837,16 @@ function codexTimelineRows(spans, domains, allSpans) {
         const bars = entries.map(entry => {
           const x = ctx.timeToX(entry.startMs);
           const w = Math.max(4, ctx.timeToX(entry.endMs) - x);
-          const outcome = !entry.started_at ? '开始时间未知' : !entry.ended_at ? '结束时间未知' :
-            ({returned:'已返回', failed:'失败', interrupted:'中断'})[entry.status] || '状态未知';
+          const outcomes = viewerText({returned:'已返回', failed:'失败', interrupted:'中断'}, {returned:'Returned', failed:'Failed', interrupted:'Interrupted'});
+          const outcome = !entry.started_at ? viewerText('开始时间未知', 'Start unknown') : !entry.ended_at ? viewerText('结束时间未知', 'End unknown') :
+            outcomes[entry.status] || viewerText('状态未知', 'Status unknown');
           const timing = [entry.started_at ? fmtClock(entry.startMs) : '?', entry.ended_at ? fmtClock(entry.endMs) : '?'].join(' → ');
-          const detail = ['启动器接收时间', timing, outcome, entry.exit_code != null ? '退出码 ' + entry.exit_code : '',
+          const detail = [viewerText('启动器接收时间', 'Launcher receipt time'), timing, outcome, entry.exit_code != null ? viewerText('退出码 ', 'Exit code ') + entry.exit_code : '',
             entry.duration_s != null ? fmtDur(entry.duration_s) : ''].filter(Boolean).join(' · ');
           const error = entry.status === 'failed' || entry.status === 'interrupted';
           return `<div class="tl-bar source-codex ${entry.isPoint ? 'is-point' : ''} ${error ? 'tool-error' : ''}" style="left:${x}px;width:${w}px;top:${5+18*entry.track}px" data-tl-head="${esc(entry.label)}" data-tl-body="${esc(detail)}"><span class="tl-bar-text">${w >= 44 ? esc(entry.label) : ''}</span></div>`;
         }).join('');
-        return `<div class="tl-row tl-compact-row"><div class="tl-session-cell tl-task-label" title="启动器接收时间 · ${esc(id)}">Codex 工具轨迹 <small>${entries.length} 次</small></div><div class="tl-lane tl-task-lane" style="width:${width}px;min-height:${Math.max(30, 9+18*ends.length)}px">${grid}${bars}</div></div>`;
+        return `<div class="tl-row tl-compact-row"><div class="tl-session-cell tl-task-label" title="${viewerText('启动器接收时间', 'Launcher receipt time')} · ${esc(id)}">${viewerText('Codex 工具轨迹', 'Codex tools')} <small>${viewerText(`${entries.length} 次`, `${entries.length} calls`)}</small></div><div class="tl-lane tl-task-lane" style="width:${width}px;min-height:${Math.max(30, 9+18*ends.length)}px">${grid}${bars}</div></div>`;
       }};
     }),
   };
@@ -1035,13 +1041,13 @@ function renderHarnessTimeline(el, tl, opts) {
     rowModels.sort((a,b) => firstTime(a) - firstTime(b));
   }
   const legendItems = [];
-  legendItems.push(workerClock ? '<span class="tl-legend-item">实测时间 →（按运行主机记录）</span>' : '<span class="tl-legend-item">任务调度窗</span>');
+  legendItems.push(`<span class="tl-legend-item">${workerClock ? viewerText('实测时间 →（按运行主机记录）', 'Observed time → (on the host)') : viewerText('任务调度窗', 'Scheduling window')}</span>`);
   if (hasReservations) legendItems.push('<span class="tl-legend-item"><i class="tl-dot" style="background:#f59e0b"></i>资源预留</span>');
   for (const [label, color] of usedOutcomes) {
     legendItems.push(`<span class="tl-legend-item"><i class="tl-dot" style="background:${color}"></i>执行请求 · ${esc(label)}</span>`);
   }
   if (hasAlignedReceipts) legendItems.push('<span class="tl-legend-item">已对齐回执</span>');
-  if (hasBenchPhases) legendItems.push('<span class="tl-legend-item">TileLang 本地 bench 阶段</span>');
+  if (hasBenchPhases) legendItems.push(`<span class="tl-legend-item">${viewerText('TileLang 本地 bench 阶段', 'Local TileLang bench phases')}</span>`);
 
   const uncovered = Math.max(0, summary.wall_clock_span_s - summary.active_wall_union_s);
   const covPill = !summary.timed_run_count ? '<span class="pill">尚无完整任务计时</span>' : `<span class="pill" title="取有起止时间的任务，重叠区间只算一次。未覆盖时段的实际活动未知。">${summary.timed_run_count || 0}/${summary.run_count || 0} 个任务有计时 · 调度窗覆盖 ${fmtDur(summary.active_wall_union_s || 0)} · 窗外 ${fmtDur(uncovered)} · 任务累计 ${fmtDur(summary.cumulative_run_s || 0)}</span>`;
@@ -1161,7 +1167,7 @@ function renderHarnessTimeline(el, tl, opts) {
   const codex = codexTimelineRows(nativeSpans, workerClock ? domains : onlyCodex ? codexDomains : new Set(), allSpans);
   if (codex.rows.length) {
     renderableRows.unshift(...codex.rows);
-    legendItems.push('<span class="tl-legend-item">Codex · 启动器接收时间</span>');
+    legendItems.push(`<span class="tl-legend-item">${viewerText('Codex · 启动器接收时间', 'Codex · launcher receipt time')}</span>`);
   }
 
   const controls = (tl.lifecycle_events || []).map(event => ({
@@ -1198,13 +1204,13 @@ function renderHarnessTimeline(el, tl, opts) {
     allSpans,
     rows: renderableRows,
     legendItems,
-    cornerLabel: sessionGroups.size ? "任务 / 会话活动" : `任务（${runs.length}）`,
+    cornerLabel: sessionGroups.size ? viewerText('任务 / 会话活动', 'Runs / session activity') : viewerText(`任务（${runs.length}）`, `Runs (${runs.length})`),
     wallClock: true,
     compactGaps: workerClock || onlyCodex,
     rightMetaHtml: workerClock ? '' : !runs.length && sessionGroups.size ? esc(recovered.spans.length + " 次工具调用") : covPill,
     allowUntimedRows: true,
     bottomHtml: nativeActivityHtml(tl, !workerClock, codex.ids) + (workerClock ? '' : renderHarnessTimingSectionHtml(tl)),
-    emptyHtml: '<div class="empty-state">暂无可绘制的 Run 时间线记录。</div>',
+    emptyHtml: `<div class="empty-state">${viewerText('暂无可绘制的 Run 时间线记录。', 'No run intervals to display.')}</div>`,
   });
 }
 
@@ -1227,10 +1233,10 @@ function renderTimeline(opts) {
     if (knowledge.length) {
       const panel = document.createElement('section');
       panel.className = 'section kb-activity';
-      panel.innerHTML = '<div class="section-title">知识查阅与采用</div>' + knowledge.map(event =>
-        `<details><summary>${esc(event.at)} · ${esc(event.run)} · ${esc(event.kind === 'created' ? '创建 ' + event.card : event.card ? '读取 ' + event.card : '搜索 ' + (event.query || '全部'))}</summary>
+      panel.innerHTML = `<div class="section-title">${viewerText('知识查阅与采用', 'Knowledge access and citations')}</div>` + knowledge.map(event =>
+        `<details><summary>${esc(event.at)} · ${esc(event.run)} · ${esc(event.kind === 'created' ? viewerText('创建 ', 'Created ') + event.card : event.card ? viewerText('读取 ', 'Read ') + event.card : viewerText('搜索 ', 'Searched ') + (event.query || viewerText('全部', 'all')))}</summary>
         ${event.card ? '' : esc((event.hits || []).join(', '))}
-        ${event.card && event.kind !== 'created' && !event.citations.length ? '未声明采用' : ''}
+        ${event.card && event.kind !== 'created' && !event.citations.length ? viewerText('未声明采用', 'No declared use') : ''}
         ${event.citations.map(c => `<div><button class="oh-chip-btn" data-jump-attempt="${esc(c.candidate)}">${esc(c.candidate)}</button> · ${esc(c.run)} · ${esc(c.hypothesis)} · ${esc(c.contribution)}
         ${c.error ? esc(c.error) : Object.entries(c.cases || {}).map(([name, values]) => `<small>${esc(name)} · ${esc(values[1].toFixed(3))} ms · ${esc(values[2].toFixed(2))}×</small>`).join(' ')}
         </div>`).join('')}</details>`).join('');

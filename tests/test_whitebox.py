@@ -62,11 +62,16 @@ def test_whitebox_sync_groups_recorded_versions_and_keeps_provenance(tmp_path):
     report = root / "tracing/strategy-report.json"
     report.write_text(json.dumps({"strategies": [
         dict(title="调整 K 分块", basis=f"评测 {first} 和 {second} 的源码差异",
+             summary="增大 K 分块以复用输入。", translations={"en": {"title": "Increase the K tile",
+                 "summary": "Use a larger K tile to reuse inputs.", "basis": f"Source diff from {first} and {second}."}},
              candidate_ids=[owners[first], owners[second]])
     ]}))
     final = sync("--strategy-report", str(report))
     inferred = next(node for node in final["strategy_nodes"] if node["title"] == "事后归纳 · 调整 K 分块")
     assert inferred["candidate_ids"] == [owners[first], owners[second]]
+    assert inferred["summary"] == "增大 K 分块以复用输入。"
+    assert inferred["translations"]["en"]["summary"] == "Use a larger K tile to reuse inputs."
+    assert inferred["posthoc"] is True
     assert inferred["parents"]
     assert inferred["parent_reasons"]
     assert owners[canceled] not in inferred["candidate_ids"]
