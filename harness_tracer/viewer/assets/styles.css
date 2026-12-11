@@ -965,6 +965,11 @@
   .tl-detail-link { padding: 2px 5px; font-size: 11px; color: var(--day-blue, #93c5fd); }
   .tl-task-lane { min-height: 68px; }
   .tl-lane .tl-bar { cursor: crosshair; padding-inline: 0; }
+  .tl-bar.source-codex {
+    background: var(--surface-2); border: 1px solid var(--day-teal, #2dd4bf);
+  }
+  .tl-bar.source-codex.tool-error { border-color: var(--day-red, #f87171); }
+  .tl-bar.source-codex .tl-bar-text { color: var(--text); text-shadow: none; }
   .tl-bar-text { padding-inline: 3px; }
   .tl-task-lane .source-run { top: 6px; height: 17px; opacity: .86; }
   .tl-task-lane .source-res { top: 27px; height: 6px; background: #f59e0b; }

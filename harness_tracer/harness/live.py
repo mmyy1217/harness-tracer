@@ -133,7 +133,7 @@ class HarnessPreview:
 
     def inputs(self):
         paths = {self.tree, self.project / "project.json", self.project / "captions.zh-CN.json"}
-        for pattern in ("runs/*/history.jsonl", "runs/*/host-events/*.json", "supervision/*/timeline.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
+        for pattern in ("runs/*/history.jsonl", "runs/*/host-events/*.json", "host-sessions/*.jsonl", "supervision/*/timeline.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
             paths.update(p for p in self.project.glob(pattern) if _file(p))
         return tuple(_stat(p) for p in sorted(paths | self.sources))
 

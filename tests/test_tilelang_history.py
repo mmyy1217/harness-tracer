@@ -23,6 +23,36 @@ def _history(project, run_id, *records, tail=""):
     return path
 
 
+def test_project_codex_host_session_keeps_activity_outside_bench(tmp_path):
+    from harness_tracer.harness.native_activity import native_activity
+
+    project = tmp_path.resolve() / ".tilelang-harness" / "demo"
+    _history(project, "v1", dict(schema="tilelang-harness/history@1", arguments={},
+        response=dict(operation="bench", phase_trace={"host_session_id": "attached"})))
+    journal = project / "host-sessions/attached.jsonl"
+    journal.parent.mkdir()
+    records = [
+        dict(operation="session_start", project="demo", source="codex_exec",
+             clock_domain="host:local", time_basis="launcher_receive"),
+        dict(operation="tool_start", span_id="item_1", tool="command_execution",
+             activity="check", command=["pytest"], at="2026-01-01T00:00:01Z"),
+        dict(operation="tool_end", span_id="item_1", status="failed", exit_code=1,
+             duration_s=4, at="2026-01-01T00:00:05Z", aggregated_output="private"),
+        dict(operation="tool_start", span_id="item_2", tool="file_change",
+             activity="edit", at="2026-01-01T00:00:10Z"),
+    ]
+    journal.write_text("".join(json.dumps(dict(record, schema="tilelang-harness/host-session@1")) + "\n"
+                               for record in records) + '{"incomplete":')
+
+    view = native_activity(project)
+    first, second = view["spans"]
+    assert first["source"] == "codex_exec" and first["run"] is None and first["clock_domain"] == "host:local"
+    assert first["command"] == ["pytest"] and first["exit_code"] == 1 and first["duration_s"] == 4
+    assert second["activity"] == "edit" and "ended_at" not in second
+    assert "private" not in json.dumps(view)
+    assert not view["gaps"]
+
+
 def test_local_phase_projection_preserves_incomplete_failed_and_unaligned_observations(tmp_path):
     project = tmp_path.resolve() / ".tilelang-harness" / "demo"
     ended = _phase("1", end="2020-01-01T00:00:11Z", status="failed")

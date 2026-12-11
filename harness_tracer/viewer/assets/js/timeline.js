@@ -752,9 +752,15 @@ function renderHarnessTimingSectionHtml(tl) {
     </div>`;
 }
 
-function nativeActivityHtml(tl, separateBench) {
+const codexActivityLabels = {
+  tool: '工具调用', edit: '编辑', web_search: '搜索', benchmark_command: '评测命令',
+  report_command: '渲染报告', check: '检查', review: '审查', environment_command: '环境命令',
+  network_command: '网络命令', network_wait: '网络等待', simulation: '流水仿真', environment: '环境检查',
+};
+
+function nativeActivityHtml(tl, separateBench, alignedSessions) {
   const evidence = tl.native_activity || {};
-  const spans = [...(evidence.spans || [])];
+  const spans = (evidence.spans || []).filter(span => !alignedSessions.has(span.session_id));
   if (separateBench) {
     for (const run of tl.runs || []) {
       for (const span of run.phase_spans || []) {
@@ -765,8 +771,6 @@ function nativeActivityHtml(tl, separateBench) {
     }
   }
   const groups = new Map();
-  const labels = {check: '检查', tool: '工具调用', edit: '编辑', review: '审查', environment_command: '环境命令',
-    network_command: '网络命令', network_wait: '网络等待', simulation: '流水仿真', environment: '环境检查'};
   for (const span of spans) {
     const group = span.clock_domain || ('来源未记录 · ' + span.run);
     if (!groups.has(group)) groups.set(group, []);
@@ -786,16 +790,60 @@ function nativeActivityHtml(tl, separateBench) {
       if (!Number.isFinite(start)) return '';
       const end = Number.isFinite(b) ? Math.max(start, b) : start;
       const activity = s.activity || s.phase || s.tool || '';
-      const label = [s.run, labels[activity] || activity, s.case, s.command?.join(' ') || s.tool].filter(Boolean).join(' · ');
+      const label = [s.run, codexActivityLabels[activity] || activity, s.case, s.command?.join(' ') || s.tool].filter(Boolean).join(' · ');
       const detail = [Number.isFinite(a) ? fmtClock(a) : '开始时间未知', Number.isFinite(b) ? fmtClock(b) : '结束时间未知'].join(' → ');
       return '<tr><td>'+esc(label)+'</td><td style="width:45%"><div style="position:relative;height:12px"><i style="position:absolute;background:#487e89;height:100%;min-width:2px;left:'+pos(start)+';width:'+((end-start)*100/Math.max(1,hi-lo)).toFixed(3)+'%"></i></div></td><td>'+esc(detail)+'</td></tr>';
     }).join('');
-    result += '<details open><summary>活动时间线 · '+esc(domain)+'</summary><table><caption>'+esc(fmtClock(lo))+' → '+esc(fmtClock(hi))+'</caption><tbody>'+rows+'</tbody></table></details>';
+    const source = items.some(item => item.source === 'codex_exec') ? 'Codex 工具轨迹 · 启动器接收时间' : '活动时间线';
+    result += '<details open><summary>'+source+' · '+esc(domain)+'</summary><table><caption>'+esc(fmtClock(lo))+' → '+esc(fmtClock(hi))+'</caption><tbody>'+rows+'</tbody></table></details>';
   }
   const gaps = evidence.gaps || [];
   if (gaps.length) result += '<details><summary>采集缺口（'+gaps.length+'）</summary>'+gaps.map(g =>
     '<div>'+esc([g.run || g.source, g.message].filter(Boolean).join(' · '))+'</div>').join('')+'</details>';
   return result;
+}
+
+function codexTimelineRows(spans, domains, allSpans) {
+  const sessions = new Map();
+  for (const span of spans) {
+    if (span.source !== 'codex_exec' || !domains.has(span.clock_domain) || !span.session_id) continue;
+    const start = Date.parse(span.started_at), end = Date.parse(span.ended_at);
+    if (!Number.isFinite(start) && !Number.isFinite(end)) continue;
+    if (Number.isFinite(start) && Number.isFinite(end) && end < start) continue;
+    const startMs = Number.isFinite(start) ? start : end;
+    const endMs = Number.isFinite(end) ? end : startMs;
+    const label = span.command?.join(' ') || codexActivityLabels[span.activity] || span.tool;
+    const row = {...span, startMs, endMs, label, layer: 'codex_exec', isPoint: startMs === endMs,
+      sweepLabel: 'Codex · ' + label};
+    if (!sessions.has(span.session_id)) sessions.set(span.session_id, []);
+    sessions.get(span.session_id).push(row);
+    allSpans.push(row);
+  }
+  return {
+    ids: new Set(sessions.keys()),
+    rows: [...sessions].map(([id, entries]) => {
+      const ends = [];
+      for (const entry of entries.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)) {
+        const free = ends.findIndex(end => end <= entry.startMs);
+        entry.track = free < 0 ? ends.length : free;
+        ends[entry.track] = entry.endMs;
+      }
+      return {renderRow(ctx, grid, width) {
+        const bars = entries.map(entry => {
+          const x = ctx.timeToX(entry.startMs);
+          const w = Math.max(4, ctx.timeToX(entry.endMs) - x);
+          const outcome = !entry.started_at ? '开始时间未知' : !entry.ended_at ? '结束时间未知' :
+            ({returned:'已返回', failed:'失败', interrupted:'中断'})[entry.status] || '状态未知';
+          const timing = [entry.started_at ? fmtClock(entry.startMs) : '?', entry.ended_at ? fmtClock(entry.endMs) : '?'].join(' → ');
+          const detail = ['启动器接收时间', timing, outcome, entry.exit_code != null ? '退出码 ' + entry.exit_code : '',
+            entry.duration_s != null ? fmtDur(entry.duration_s) : ''].filter(Boolean).join(' · ');
+          const error = entry.status === 'failed' || entry.status === 'interrupted';
+          return `<div class="tl-bar source-codex ${entry.isPoint ? 'is-point' : ''} ${error ? 'tool-error' : ''}" style="left:${x}px;width:${w}px;top:${5+18*entry.track}px" data-tl-head="${esc(entry.label)}" data-tl-body="${esc(detail)}"><span class="tl-bar-text">${w >= 44 ? esc(entry.label) : ''}</span></div>`;
+        }).join('');
+        return `<div class="tl-row tl-compact-row"><div class="tl-session-cell tl-task-label" title="启动器接收时间 · ${esc(id)}">Codex 工具轨迹 <small>${entries.length} 次</small></div><div class="tl-lane tl-task-lane" style="width:${width}px;min-height:${Math.max(30, 9+18*ends.length)}px">${grid}${bars}</div></div>`;
+      }};
+    }),
+  };
 }
 
 function renderHarnessTimeline(el, tl, opts) {
@@ -806,6 +854,9 @@ function renderHarnessTimeline(el, tl, opts) {
     .map(s => s.clock_domain || ('unknown:' + r.run_id))));
   const workerClock = domains.size <= 1 && runs.length > 0 && runs.every(run => run.lifecycle_status === 'recorded'
     && !run.admitted_at && !run.ended_at) && !tl.session_evidence?.spans?.length;
+  const nativeSpans = tl.native_activity?.spans || [];
+  const codexDomains = new Set(nativeSpans.filter(span => span.source === 'codex_exec').map(span => span.clock_domain));
+  const onlyCodex = !runs.length && codexDomains.size === 1 && !tl.session_evidence?.spans?.length;
   const summary = tl.summary || {};
   const refEndMs = tl.reference_end_at ? Date.parse(tl.reference_end_at) : NaN;
   const allSpans = [];
@@ -1107,6 +1158,11 @@ function renderHarnessTimeline(el, tl, opts) {
       </div>`;
     },
   }));
+  const codex = codexTimelineRows(nativeSpans, workerClock ? domains : onlyCodex ? codexDomains : new Set(), allSpans);
+  if (codex.rows.length) {
+    renderableRows.unshift(...codex.rows);
+    legendItems.push('<span class="tl-legend-item">Codex · 启动器接收时间</span>');
+  }
 
   const controls = (tl.lifecycle_events || []).map(event => ({
     startMs: Date.parse(event.at), endMs: Date.parse(event.at), isPoint: true,
@@ -1144,10 +1200,10 @@ function renderHarnessTimeline(el, tl, opts) {
     legendItems,
     cornerLabel: sessionGroups.size ? "任务 / 会话活动" : `任务（${runs.length}）`,
     wallClock: true,
-    compactGaps: workerClock,
+    compactGaps: workerClock || onlyCodex,
     rightMetaHtml: workerClock ? '' : !runs.length && sessionGroups.size ? esc(recovered.spans.length + " 次工具调用") : covPill,
     allowUntimedRows: true,
-    bottomHtml: nativeActivityHtml(tl, !workerClock) + (workerClock ? '' : renderHarnessTimingSectionHtml(tl)),
+    bottomHtml: nativeActivityHtml(tl, !workerClock, codex.ids) + (workerClock ? '' : renderHarnessTimingSectionHtml(tl)),
     emptyHtml: '<div class="empty-state">暂无可绘制的 Run 时间线记录。</div>',
   });
 }
