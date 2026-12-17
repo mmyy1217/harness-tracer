@@ -19,7 +19,7 @@ SUPPORTED_SEARCH_SCHEMAS = {"operator-harness/search@1", "operator-harness/searc
 SUPPORTED_PROJECT_SCHEMA = "operator-harness/project@1"
 PROJECT_STATE_DIRS = (".workspace", ".tilelang-harness")
 BACKEND_METRICS = {"cpu": "cpu_wall_ms", "torch_npu": "mean_device_busy_union_ms"}
-MAX_CODE_SNAPSHOT_BYTES = 512 * 1024
+MAX_CODE_SNAPSHOT_BYTES = None  # Import complete text sources, independent of attachment limits.
 
 _META_START = "<!-- harness-metadata -->"
 _META_END = "<!-- /harness-metadata -->"

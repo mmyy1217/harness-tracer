@@ -385,12 +385,11 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
                 || nativeLayout.xLeft.sibling === nativeLayout.xLeft.child) {
               throw new Error('Native report should put branches on a compact row below their observed parent');
             }
-            const source = {x: 0, y: 0, w: 300, h: 44}, target = {x: 0, y: 64, w: 300, h: 44};
-            const direct = nativeVerticalRoute(source, target, [], 0);
-            if (JSON.stringify(direct) !== '[[150,44],[150,64]]' ||
-                nativeVerticalRoute(source, target, [{x1: 140, x2: 160, y1: 48, y2: 60}], 0) !== null) {
-              throw new Error('Vertical paths should attach to the bottom / top and avoid crossing other cards');
-            }
+            const side = layoutNativeStrategyCards([
+              {id:'control',control:'aa'}, {id:'frozen',control:'baseline'}, {id:'root'}
+            ], {codeEdges:[]}, [], 300);
+            if (side.xLeft.control !== side.xLeft.frozen || side.xLeft.control <= side.xLeft.root ||
+                side.depth.root !== 0 || !side.side.has('frozen')) throw Error('controls displaced search');
             // Closed empty leaf is foldable; current node N2 is protected
             if (!model.foldableLeaves.has('N_CLOSED') || model.foldableLeaves.has('N2')) {
               throw new Error('Unexpected foldableLeaves: ' + [...model.foldableLeaves]);
@@ -528,7 +527,6 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
               minX: 0, minY: 0, boundMaxX: 764, boundMaxY: 424, maxX: 924, maxY: 564,
             };
             renderUnifiedSvgEdges();
-            document.getElementById = origGetEl;
             if (!capturedCandSvg.includes('代码继承 · code_from')) {
               throw new Error('Cross-branch code_from edge missing pill label on foreground cand-edges-layer');
             }
@@ -547,6 +545,33 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
             if (capturedStratSvg.includes('C1 → C4')) {
               throw new Error('Candidate code_from edges must live on foreground cand-edges-layer, not background edges-layer');
             }
+            // With a single C on each side, keep both anchors on the C rows.
+            const savedCtx = state.unifiedRenderCtx;
+            const compactNodes = [{id:'N0',candidates:[{id:'C1'}]}, {id:'N1',candidates:[{id:'C2'}]}];
+            state.unifiedRenderCtx = {...savedCtx, model:{...multiModel, compactNative:true,
+              nodeById:new Map(compactNodes.map(n=>[n.id,n])),
+              codeEdges:[{source:'C1',target:'C2',type:'code_from'}], pivotEdges:[]}};
+            renderUnifiedSvgEdges();
+            if (!capturedCandSvg.includes('cy="84.0"') || !capturedCandSvg.includes('372.0') ||
+                !capturedCandSvg.includes('stroke="var(--code-lineage)"') ||
+                !capturedCandSvg.includes('marker-end="url(#arr-code)"')) {
+              throw Error('Candidate anchors or color changed: ' + capturedCandSvg);
+            }
+            state.unifiedRenderCtx = savedCtx;
+            renderUnifiedSvgEdges();
+
+            // A focused root keeps the downstream strategy and code routes on the canvas.
+            for (const [kind,id] of [['strategy','N0'],['attempt','C1']]) {
+              state.selection = {kind,id};
+              state.unifiedRenderCtx.hl = computeUnifiedFocus(multiModel);
+              renderUnifiedSvgEdges();
+              const child = renderCandidateSubCardHtml(DAG.attempts[3], multiModel, state.unifiedRenderCtx.hl);
+              if (!child.includes('dimmed') || !capturedCandSvg.includes('C1 → C4') ||
+                  !capturedStratSvg.includes('N0 → N1') || !capturedStratSvg.includes('opacity="0.14"')) {
+                throw new Error('Focus must dim downstream cards and routes for ' + id);
+              }
+            }
+            document.getElementById = origGetEl;
             // Strict focus state machine checks:
             // 1) Selecting C2 overrides highlightBest cleanly (C4 is dimmed; C1 is ancestor; C2->C4 is NOT lit)
             state.highlightBest = true;
@@ -575,6 +600,25 @@ def test_unified_compound_graph_runtime_model_and_non_retrospective_lineage(tmp_
             const fN1 = computeUnifiedFocus(model);
             if (!fN1 || fN1.mode !== 'strategy' || !fN1.strats.has('N1') || !fN1.strats.has('N0') || !fN1.codeEdges.has('code_from:C1->C2')) {
               throw new Error('Strategy focus N1 failed: ' + JSON.stringify(fN1));
+            }
+            // A click on a strategy or its only candidate follows the full upstream chain.
+            const chain = {...model, codeEdges:[
+              {type:'code_from',source:'C1',target:'C3'},
+              {type:'code_from',source:'C3',target:'C2'},
+              {type:'code_from',source:'C2',target:'C4'},
+            ]};
+            for (const [kind,id] of [['strategy','N1'],['attempt','C2']]) {
+              state.selection = {kind,id};
+              const lineage = computeUnifiedFocus(chain);
+              if (!knowledgeInFocus({id:'N0',strategy:true},lineage) ||
+                  !knowledgeInFocus({id:'C1'},lineage) || !knowledgeInFocus({id:'C3'},lineage) ||
+                  knowledgeInFocus({id:'C4'},lineage) || knowledgeInFocus({id:'C1'},null)) {
+                throw new Error('Knowledge focus diverges from lineage for '+id);
+              }
+              if (!lineage.ancestorCands.has('C1') || !lineage.ancestorCands.has('C3') ||
+                  lineage.cands.has('C4') || lineage.codeEdges.size!==2) {
+                throw new Error('Broken ancestor focus for ' + id);
+              }
             }
             // 4) Clearing selection restores highlightBest cleanly; turning off highlightBest returns idle (null)
             state.selection = { kind: null, id: null };
@@ -862,6 +906,7 @@ def test_native_operator_harness_drawers_runtime(tmp_path):
         js_dir.joinpath("layout.js").read_text(encoding="utf-8"),
         js_dir.joinpath("dag_unified.js").read_text(encoding="utf-8"),
         js_dir.joinpath("case_strategies.js").read_text(encoding="utf-8"),
+        js_dir.joinpath("compare.js").read_text(encoding="utf-8"),
         js_dir.joinpath("drawer.js").read_text(encoding="utf-8"),
         js_dir.joinpath("matrix.js").read_text(encoding="utf-8"),
         js_dir.joinpath("materials.js").read_text(encoding="utf-8"),
@@ -1097,6 +1142,26 @@ try {
   const svg = document.querySelector('#edges-layer');
   const paths = [...svg.querySelectorAll('.edge-line')];
   check(paths.length === 338, 'missing routed edges');
+  check(optimizationCount({live_candidates:true, candidates:{
+    'freeze-b':{}, 'bench-aa':{origin_run:'aa'}, 'bench-ref':{origin_run:'torch-reference'},
+    'bench-v1':{version_number:1}, 'bench-v2':{version_number:2}
+  }}) === 2, 'control measurements counted as candidates');
+  const obstacle = {left:100, right:240, top:60, bottom:190};
+  const link = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  for (const reverse of [false, true]) {
+    link.setAttribute('d', knowledgeRoute(10,20,300,130,[obstacle],1,reverse));
+    const len = link.getTotalLength();
+    check(len > 290, 'missing knowledge edge');
+    for (let i = 0; i <= len; i += 2) {
+      const {x,y} = link.getPointAtLength(i);
+      check(x < 100 || x > 240 || y < 60 || y > 190, 'knowledge edge intersects a card');
+    }
+  }
+  for (const marker of document.querySelectorAll('marker')) {
+    check(marker.getAttribute('markerUnits') === 'userSpaceOnUse' &&
+          marker.markerWidth.baseVal.value <= 8 && marker.markerHeight.baseVal.value <= 7,
+          'oversized or stroke-dependent arrowhead ' + marker.id);
+  }
   const sv = svg.getBoundingClientRect();
   for (const path of paths) {
     const b = path.getBoundingClientRect();
@@ -1105,6 +1170,19 @@ try {
   }
   const vp = document.querySelector('#dag-viewport').getBoundingClientRect();
   const selected = document.querySelector('.node-card.selected').getBoundingClientRect();
+  const inspector = document.querySelector('#detail-drawer').getBoundingClientRect();
+  check(inspector.top >= vp.bottom && inspector.width >= vp.width, 'bottom inspector overlaps canvas');
+  check(getComputedStyle(document.querySelector('#drawer-body')).flexDirection === 'row', 'horizontal inspector');
+  check(resultTone('已测 · 有精度失败') === 'flag-fail' && resultTone('PASS') === 'flag-ok', 'outcome colors');
+  const calls = [0,1,2].map(ms => ({source:'codex_exec', clock_domain:'host', session_id:'s',
+    started_at:new Date(ms).toISOString(), ended_at:new Date(ms+1).toISOString(), command:['cat']}));
+  const tracks = document.createElement('div');
+  tracks.innerHTML = separateToolGrid(calls, new Set(), 600);
+  check(tracks.querySelectorAll('.source-codex').length === 3, 'tool spans missing');
+  check(!separateToolGrid(calls, new Set(['s']), 600), 'duplicate session on independent axis');
+  const packed = codexTimelineRows(calls,new Set(['host']),[]);
+  tracks.innerHTML = packed.rows[0].renderRow({timeToX:t=>t/100},'',600);
+  check(new Set([...tracks.querySelectorAll('.source-codex')].map(e=>e.style.top)).size === 3, 'short calls overlap');
   check(state.scale >= .55 && Math.abs(selected.left + selected.width/2 - vp.left - vp.width/2) < 3,
         'selection outside readable viewport');
   check(document.querySelector('#drawer-title').textContent.includes('latency_ms=2.5'), 'drawer primary metric');
@@ -1118,6 +1196,85 @@ try {
   const ticks = [...timeline.querySelectorAll('.tl-tick')].map(el => el.textContent);
   check(ticks.length > 1 && !ticks.includes('37.0s') && !ticks.includes('1m7s') && !ticks.includes('1m42s'),
         'irregular ticks ' + ticks);
+  closeDrawer();
+  timeline.remove();  // The temporary tick fixture must not consume the drawer’s flex space.
+  const emptyDeck = document.querySelector('#detail-drawer.empty-deck');
+  for (const [height, ratio] of [['', .33], ['80vh', .80], ['5vh', .20]]) {
+    emptyDeck.style.height = height;
+    check(Math.abs(emptyDeck.offsetHeight - innerHeight * ratio) <= 1, 'inspector height ' + height);
+  }
+  document.body.appendChild(timeline);
+  timeline.className = 'timeline-view';
+  timeline.style.cssText = 'position:fixed;inset:0';
+  showTrajectory(timeline, {markers:[{session_id:'s',sequence:1,operation:'turn_start'},
+    {session_id:'s',sequence:3,operation:'message_received'}],
+    spans:Array.from({length:2000},(_,i)=>({...calls[0],sequence:2+i*2,span_id:String(i)}))});
+  const sample = {source_clock:'host:b',target_clock:'host:a',offset_ns:'-1000000000',
+                  uncertainty_ns:'2000000',timestamps_ns:['0','1000000000','1000000000','0']};
+  const observed = {spans:[{session_id:'s',clock_domain:'host:a',startMs:0,endMs:1}],
+                    alignments:[sample]};
+  const phases = {runs:[{run_id:'r',phase_spans:[
+    {phase:'accuracy',status:'failed',clock_domain:'host:b',startMs:1010,endMs:1050},
+    {phase:'benchmark',clock_domain:'host:b',startMs:501000}]}]};
+  for(const timestamps_ns of [undefined,[],['0','bad','0','0']]) {
+    const legacy=trajectoryEvents({...observed,alignments:[{...sample,timestamps_ns}]},phases);
+    check(legacy[1].axis==='host:b','invalid clock sample must stay separate');
+  }
+  const aligned = trajectoryEvents(observed,phases);
+  check(aligned[1].axis==='host:a' && aligned[1].start===10 && aligned[1].end===50 &&
+    aligned[1].failed && aligned[1].uncertainty===2, 'clock projection changed measurements');
+  check(aligned[2].axis==='host:b', 'expired alignment');
+  check(trajectoryEvents({spans:observed.spans},phases)[1].axis==='host:b','invented alignment');
+  timeline.querySelector('[data-zoom="2"]').click();
+  const map = timeline.querySelector('.traj-map');
+  check(map.scrollWidth>map.clientWidth*1.4,'timeline cannot pan');
+  const visible = timeline.querySelectorAll('.traj-row');
+  check(visible.length > 2 && visible.length < 60, 'unbounded call list');
+  check(visible[1].textContent.includes('cat') && visible[2].textContent.includes('助手消息'), 'receipt order');
+  visible[1].click();
+  check(timeline.querySelector('.traj-detail').textContent.includes('cat'), 'missing command detail');
+  const intervals=[{start:0,end:6,lane:4,e:{}},{start:2,end:7,lane:4,e:{}},
+    {start:8,end:20,lane:5,e:{}},{start:9,end:99,lane:8,e:{admitted_at:'run'}}];
+  check(trajectoryCoverage(intervals,1,10)===8 && trajectoryCoverage(intervals,1,10,4)===6,
+        'concurrent intervals must be clipped and counted once');
+  trajectory.reset();
+  check(map.scrollLeft===0 && trajectory.zoom===1,'fit reset');
+  const group=timeline.querySelector('[data-group]');
+  for(const grouping of ['strategy','candidate','activity']) {
+    group.value=grouping;
+    group.onchange();
+    check(trajectory.grouping===grouping,'group switch');
+  }
+  for(const mode of ['calls','duration']) {
+    timeline.querySelector('[data-mode="'+mode+'"]').click();
+    check(trajectory.mode===mode,'mode switch');
+  }
+  timeline.querySelector('[data-mode="calls"]').click();
+  check(renderRooflineEvidence({error:"unknown target: 'cpu'"}).includes('不适用'),'CPU roofline unavailable');
+  check(renderRooflineEvidence({error:"invalid input"}).includes('分析失败'),'retain real roofline failures');
+  const aliases = {strategy_nodes:[{id:'N-f00',posthoc:true},{id:'N1'}]};
+  check(strategyNumber(aliases.strategy_nodes[0],aliases)==='N2' &&
+    aliases.strategy_nodes[0].id==='N-f00','report labels must preserve registered IDs');
+  const chart = timeline.querySelector('.traj-map canvas');
+  const initialHeight = timeline.querySelector('.traj-list').scrollHeight;
+  chart.setPointerCapture=()=>{};
+  chart.hasPointerCapture=()=>true;
+  const ptr=x=>({pointerId:1,button:0,clientX:x,offsetX:x,offsetY:30,preventDefault(){}});
+  chart.onpointerdown(ptr(196));
+  chart.onpointermove(ptr(201));
+  chart.onpointerup();
+  check(timeline.querySelector('.traj-list').scrollHeight===initialHeight &&
+    timeline.querySelector('[data-timeline-focus=inside]') &&
+    timeline.querySelector('[data-timeline-focus=outside]'),'brushing must preserve surrounding rows');
+  chart.onpointerdown(ptr(300));
+  chart.onclick(ptr(300));
+  check(!trajectory.range,'empty click must clear range');
+  trajectory.reset();
+  timeline.querySelector('.traj-row').click();
+  check(trajectory.zoom===1,'list click must preserve fit');
+  trajectory.zoomBy(4);
+  timeline.querySelectorAll('.traj-row')[1].click();
+  check(trajectory.zoom===4,'list click must preserve zoom');
   document.body.textContent = 'geometry passed';
 } catch (e) { document.body.textContent = e.stack; }
 </script>

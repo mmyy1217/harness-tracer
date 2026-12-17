@@ -27,10 +27,16 @@ JS_ASSETS: Tuple[str, ...] = (
     "dag_attempt.js",
     "dag_unified.js",
     "case_strategies.js",
+    "compare.js",
     "drawer.js",
+    "trajectory.js",
     "timeline.js",
     "profiling.js",
     "matrix.js",
+    "roofline_data.js",
+    "roofline_plot.js",
+    "roofline.js",
+    "performance.js",
     "materials.js",
     "app.js",
 )
@@ -58,13 +64,14 @@ def _escape_inline_script_json(raw_json: str) -> str:
     )
 
 
-@lru_cache(maxsize=1)
-def _load_bundle() -> Tuple[str, str, str, str]:
+@lru_cache(maxsize=2)
+def _load_bundle(live: bool = False) -> Tuple[str, str, str, str]:
     """Load `(template_html, styles_css, app_js, assets_sig)` from packaged viewer assets."""
     assets_root = resources.files("harness_tracer.viewer").joinpath("assets")
     template_html = assets_root.joinpath("template.html").read_text(encoding="utf-8")
     styles_css = assets_root.joinpath("styles.css").read_text(encoding="utf-8")
 
+    styles_css += "\n" + assets_root.joinpath("roofline_live.css" if live else "roofline.css").read_text(encoding="utf-8")
     js_dir = assets_root.joinpath("js")
     js_parts = []
     digest = hashlib.sha256()
@@ -73,6 +80,10 @@ def _load_bundle() -> Tuple[str, str, str, str]:
     digest.update(b"styles.css\0")
     digest.update(styles_css.encode("utf-8"))
     for name in JS_ASSETS:
+        # Live monitoring uses a compact dashboard. Offline reports retain
+        # trial selection, partial results and detailed comparison controls.
+        if live and name in ("performance.js", "roofline.js"):
+            name = name.replace(".js", "_live.js")
         src = js_dir.joinpath(name).read_text(encoding="utf-8")
         js_parts.append(src)
         digest.update(f"js/{name}\0".encode("utf-8"))
@@ -88,7 +99,7 @@ VIEWER_ASSETS_SIG: str = _load_bundle()[3]
 
 def render_html(dag: Dict[str, Any], live_api: Optional[str] = None) -> str:
     """Render a self-contained single-file offline HTML viewer for `dag`."""
-    template_html, styles_css, app_js, _ = _load_bundle()
+    template_html, styles_css, app_js, _ = _load_bundle(True) if live_api else _load_bundle()
     title = html_lib.escape(str((dag.get("meta") or {}).get("title") or "Agent Tracing DAG"))
     safe_dag = _sanitize_json_value(dag)
     dag_json = _escape_inline_script_json(

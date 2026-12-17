@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
 import json
 from typing import Any
 from urllib.parse import unquote
@@ -27,15 +28,21 @@ def serve_trace(store: TraceStore, host: str = "127.0.0.1", port: int = 8765, fo
         raise ValueError("following requires a loopback preview bound to an enabled Harness project")
     follower = HarnessPreview(store, binding) if follow_harness else None
 
+    code = {}
+    cached = {}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def reply(self, status: int, content_type: str, body: bytes) -> None:
+        def reply(self, status: int, content_type: str, body: bytes, etag: str = "") -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
+            if etag:
+                self.send_header("ETag", etag)
+            if status != 304:
+                self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
@@ -43,8 +50,13 @@ def serve_trace(store: TraceStore, host: str = "127.0.0.1", port: int = 8765, fo
             if binding and self.path == "/api/preview":
                 self.reply(200, "application/json", json.dumps(binding).encode())
                 return
+            if self.path.startswith("/api/code/"):
+                body = code.get(self.path[len("/api/code/"):])
+                self.reply(200 if body else 404, "application/json", body or b"{}")
+                return
+            compact = self.path == "/api/dag?compact=1"
             health = None
-            if follower and self.path in ("/api/dag", "/api/selfcheck", "/", "/index.html"):
+            if follower and (compact or self.path in ("/api/dag", "/api/selfcheck", "/", "/index.html")):
                 try:
                     health = follower.check(self.server.server_port, force=self.path == "/api/selfcheck")
                 except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -52,7 +64,7 @@ def serve_trace(store: TraceStore, host: str = "127.0.0.1", port: int = 8765, fo
                 if self.path == "/api/selfcheck":
                     self.reply(200, "application/json", json.dumps(health).encode())
                     return
-            if self.path in ("/", "/index.html", "/api/dag"):
+            if compact or self.path in ("/", "/index.html", "/api/dag"):
                 try:
                     pending = binding and not store.meta_path.is_file()
                     if pending:
@@ -65,17 +77,40 @@ def serve_trace(store: TraceStore, host: str = "127.0.0.1", port: int = 8765, fo
                                                  "materials": collect_materials(project, [], {}, {})
                                                  if health["state"] == "awaiting_first_sync" else []},
                         }
+                    elif (compact or self.path != "/api/dag") and follower and follower.live_candidates and health.get("state") == "current":
+                        if not cached or cached["signature"] != follower.signature:
+                            fresh = build_dag(store)
+                            blobs = {}
+                            for attempt in fresh["attempts"]:
+                                changes = attempt.get("code_changes")
+                                if not changes or not changes.get("files"):
+                                    continue
+                                payload = json.dumps(changes, ensure_ascii=False, allow_nan=False).encode()
+                                key = hashlib.sha256(payload).hexdigest()
+                                blobs[key] = payload
+                                attempt["code_changes"] = dict(files=[], token=key)
+                            code.clear()
+                            code.update(blobs)
+                            cached.update(signature=follower.signature, dag=fresh)
+                        dag = cached["dag"]
+                        for run in dag["operator_harness"]["execution_timeline"]["runs"]:
+                            run.pop("live_phases", None)
                     else:
                         dag = build_dag(store)
                     if health:
                         dag["preview_health"] = health
                         if health["state"] == "current":
                             add_live_phases(follower.project, dag)
-                    if self.path == "/api/dag":
+                    if compact or self.path == "/api/dag":
                         body = json.dumps(dag, ensure_ascii=False, allow_nan=False).encode()
-                        self.reply(202 if pending else 200, "application/json; charset=utf-8", body)
+                        # Hash the actual projection, including transient worker heartbeats.
+                        etag = '"' + hashlib.sha256(body).hexdigest() + '"' if not pending else ""
+                        if etag and self.headers.get("If-None-Match") == etag:
+                            self.reply(304, "application/json", b"", etag)
+                        else:
+                            self.reply(202 if pending else 200, "application/json; charset=utf-8", body, etag)
                     else:
-                        self.reply(200, "text/html; charset=utf-8", render_html(dag, live_api="/api/dag").encode())
+                        self.reply(200, "text/html; charset=utf-8", render_html(dag, live_api="/api/dag?compact=1" if follower else "/api/dag").encode())
                 except (ValueError, KeyError, TypeError) as exc:
                     self.reply(503, "text/plain; charset=utf-8", str(exc).encode())
                 return

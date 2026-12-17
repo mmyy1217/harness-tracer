@@ -363,6 +363,13 @@ function measureCanvasLocalRect(el, stageEl) {
   return { x, y, w: el.offsetWidth || 0, h: el.offsetHeight || 0 };
 }
 
+// Use graph units so thicker focus/hover strokes never enlarge the arrowhead.
+// The tip meets the card border, leaving room for a shaft in the 20px row gap.
+function edgeMarker(id, color) {
+  return `<marker id="${id}" markerUnits="userSpaceOnUse" markerWidth="7" markerHeight="6"
+    refX="7" refY="3" orient="auto"><path d="M0 0L7 3L0 6L1.4 3Z" fill="${color}" stroke="none"/></marker>`;
+}
+
 function roundedOrthogonalPath(pts, radius) {
   // Remove consecutive duplicates & collinear intermediate points.
   const clean = [];

@@ -4,14 +4,16 @@ const state = {
   selection: { kind: null, id: null },
   drawerTab: 'flow',
   highlightBest: false,
+  fullOverview: false,
   showRefEdges: true,
-  showKnowledge: true,
   collapsedStrategies: {},
-  drawerWidth: Math.max(360, Math.round((typeof window !== 'undefined' ? window.innerWidth : 1280) * 0.5)),
   activeLoopIter: {},
   activeTreeBranch: {},
   activeSingleRun: {},
   codeFileMode: {},
+  readerOpen: true,
+  readerCandidates: new Map(),
+  readerFiles: new Map(),
   drawerForcedInAltView: false,
   tlCompressGaps: null,
   tlZoom: 1,
@@ -53,6 +55,31 @@ const state = {
 
 function viewerText(zh, en) {
   return state.language === 'en' ? en : zh;
+}
+
+// Short labels belong to this report only. Links and selections always use the original ID.
+const strategyNumbers = new WeakMap();
+function strategyNumber(node,oh) {
+  if (!node || node.synthetic) return '';
+  if (!node.posthoc || !oh?.strategy_nodes) return node.id || '';
+  const nodes=oh.strategy_nodes;
+  if (!strategyNumbers.has(nodes)) {
+    const reserved=new Set(nodes.filter(n=>!n.posthoc).map(n=>n.id));
+    const numbers=new Map();
+    let next=1;
+    for (const n of nodes) {
+      if (!n.posthoc) continue;
+      while (reserved.has('N'+next)) next++;
+      numbers.set(n.id,'N'+next++);
+    }
+    strategyNumbers.set(nodes,numbers);
+  }
+  return strategyNumbers.get(nodes).get(node.id) || node.id;
+}
+
+function strategyHeading(node,oh) {
+  const id=strategyNumber(node,oh), title=strategyText(node).title;
+  return id && title!==id ? id+' · '+title : title;
 }
 
 function strategyText(node) {
@@ -271,7 +298,7 @@ function timingStatusLabel(st) {
 function harnessTimelineData() {
   const oh = (typeof ohData === 'function') ? ohData() : (DAG && DAG.operator_harness);
   const tl = oh && oh.execution_timeline;
-  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.native_activity?.spans?.length || tl.session_evidence?.spans?.length)) {
+  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.native_activity?.spans?.length || tl.native_activity?.markers?.length || tl.session_evidence?.spans?.length)) {
     return tl;
   }
   return null;
@@ -300,10 +327,39 @@ function displayTitle(att) {
   return /^[:：]/.test(suffix) ? suffix.slice(1).trimStart() : title;
 }
 
+function measurementHighlight(oh) {
+  const rank = oh?.live_candidates && oh.tilelang_measurements?.highlight;
+  if (!rank?.targets?.length || (rank.kind !== 'official' && DAG.promoted_attempt_id)) return null;
+  const ids = new Set(rank.targets.map(t => t.candidate_id));
+  const label = rank.kind === 'official' ? viewerText('正式最优', 'Official best')
+    : rank.kind === 'local' ? viewerText('局部最优', 'Per-shape best')
+    : viewerText('诊断最优', 'Diagnostic best');
+  const median = rank.targets.every(t => Number.isFinite(t.median_ratio));
+  const byShape = rank.aggregation === 'geomean_of_case_medians';
+  const rule = byShape ? viewerText('仅计有效全量评测。先取各用例耗时比中位数，再取等权几何平均，越低越好。未晋升',
+                                    'Valid full runs only. Equal-weight geometric mean of per-shape median latency ratios. Lower is better. Not promoted')
+    : rank.kind === 'diagnostic'
+    ? median ? viewerText(`完整候选 ${rank.candidate_count} 个。每轮对各用例耗时比取几何平均，再按各轮中位数排名，未晋升`,
+                          `${rank.candidate_count} full candidates. Median of per-evaluation geometric mean latency ratios, not promoted`)
+             : viewerText('按全量耗时比几何平均排序，未晋升','Ranked by geometric mean latency ratio, not promoted')
+    : rank.kind === 'local' ? (median ? viewerText('按各 shape 的耗时比中位数排名，未晋升','Median latency ratio per shape, not promoted')
+                                    : viewerText('仅比较已测 shape，未晋升', 'Measured shapes only, not promoted')) : '';
+  const names = [...ids].map(id => candidateVersionLabel(id, oh));
+  const details = byShape ? rank.targets.map(t => [
+    candidateVersionLabel(t.candidate_id, oh),
+    viewerText(`${t.sample_count} 轮综合耗时比`, `Aggregate ratio over ${t.sample_count} runs`) + ' ' + t.score_ratio.toPrecision(6),
+    ...t.cases.map(name => name + ' ' + t.case_medians[name].median_ratio.toPrecision(6))
+  ].join(' · ')) : rank.targets.map(t => [candidateVersionLabel(t.candidate_id, oh),
+    t.cases.join(', '), median && viewerText(`${t.sample_count} 轮中位数 ${t.median_ratio.toPrecision(6)}`,
+      `Median of ${t.sample_count} runs: ${t.median_ratio.toPrecision(6)}`),
+    t.median_sources?.map(r=>r.evaluation_id).join(' / ') || t.evaluation_id].filter(Boolean).join(' · '));
+  return {ids, label, names, title: [label, rule, ...details].filter(Boolean).join('\n')};
+}
+
 function hasBestHighlightTarget() {
   const oh = (typeof ohData === 'function') ? ohData() : (DAG && DAG.operator_harness);
   if (oh) {
-    if (DAG.promoted_attempt_id || DAG.selected_attempt_id) return true;
+    if (measurementHighlight(oh) || DAG.promoted_attempt_id || DAG.selected_attempt_id) return true;
     const cmpGroups = Array.isArray(oh.comparison_groups) ? oh.comparison_groups : [];
     if (cmpGroups.length > 0) {
       return cmpGroups.some(g => Boolean(g && g.fastest_verified_candidate_id));
@@ -438,4 +494,16 @@ function harnessCandidateStatus(status) {
   if (status === 'producer_finished') return '本轮已结束';
   return ({open:'进行中', closed:'已结束', parked:'已搁置', passed:'已通过', failed:'失败',
     pending:'待处理', registered:'已登记', regressed:'性能未达标', promoted:'已晋升'})[status] || status;
+}
+
+// Keep an explicit negative outcome ahead of a mixed success/failure summary.
+function resultTone(status) {
+  const label = String(status || '');
+  if (/失败|错误|未通过|问题|中断|未达标|target missed|regressed|\b(fail(ed|ures?)?|error|interrupted)\b/i.test(label)) return 'flag-fail';
+  if (/^(精度通过|Passed) \d+\/\d+$/i.test(label)) return 'flag-wait';
+  if (/^(分次通过|Across runs) \d+\/\d+$/i.test(label)) return 'flag-covered';
+  if (/待终态|awaiting final|未知|未见|尚无|未晋升|unknown|unresolved|no final/i.test(label)) return 'flag-wait';
+  if (/晋升|最终|交付|\b(promoted|selected|final)\b/i.test(label)) return 'flag-win';
+  if (/通过|精度正常|\b(pass(ed)?|ok)\b/i.test(label)) return 'flag-ok';
+  return '';
 }

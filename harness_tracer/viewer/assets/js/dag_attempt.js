@@ -193,11 +193,12 @@ function renderDag() {
   // Pass 3: PCB-style orthogonal circuit routing (clean vertical spine + side-channel bypasses).
   const defs = `
     <defs>
-      <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#3b82f6"/></marker>
-      <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#ef4444"/></marker>
-      <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#10b981"/></marker>
-      <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="var(--day-secondary, #94a3b8)"/></marker>
-      <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="var(--day-purple, #a78bfa)"/></marker>
+      ${edgeMarker('arr-blue', '#3b82f6')}
+      ${edgeMarker('arr-light-blue', 'var(--day-blue, #60a5fa)')}
+      ${edgeMarker('arr-red', '#ef4444')}
+      ${edgeMarker('arr-green', '#10b981')}
+      ${edgeMarker('arr-slate', 'var(--day-secondary, #94a3b8)')}
+      ${edgeMarker('arr-purple', 'var(--day-purple, #a78bfa)')}
     </defs>`;
 
   function brightColor(c) {
@@ -214,6 +215,7 @@ function renderDag() {
     if (color === '#10b981' || color === '#059669') return 'url(#arr-green)';
     if (color === 'var(--day-secondary, #94a3b8)' || color === '#64748b') return 'url(#arr-slate)';
     if (color === 'var(--day-purple, #a78bfa)' || color === '#7c3aed') return 'url(#arr-purple)';
+    if (color === 'var(--day-blue, #60a5fa)') return 'url(#arr-light-blue)';
     return 'url(#arr-blue)';
   }
 
@@ -339,7 +341,7 @@ function renderDag() {
     const tipBody = esc(e.reason || '');
     svgHtml += `<g class="edge-group" opacity="${opacity}" style="color:${strokeCol}">
       <path class="edge-hit" d="${d}" fill="none" stroke="transparent" stroke-width="16" data-tip-head="${tipHead}" data-tip-body="${tipBody}"></path>
-      <path class="edge-line" d="${d}" fill="none" stroke="${strokeCol}" stroke-width="${dimmed ? 1.5 : 2.3}" ${dash} marker-end="${markerFor(strokeCol)}"></path>
+      <path class="edge-line" d="${d}" fill="none" stroke="${strokeCol}" stroke-width="${dimmed ? 1 : (hl ? 1.65 : 1.4)}" ${dash} marker-end="${markerFor(strokeCol)}"></path>
       <rect class="edge-pill-bg" x="${(lx - pillW / 2).toFixed(1)}" y="${(ly - pillH / 2).toFixed(1)}" width="${pillW}" height="${pillH}" rx="5" stroke="${strokeCol}" stroke-opacity="0.55"></rect>
       <text class="edge-label" x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle">${esc(labelText)}</text>
     </g>`;

@@ -69,13 +69,15 @@ from .harness.contracts import (
 )
 from .harness.measurements import collect_measurements
 from .harness import lightweight
+from .harness.history import history_projection
 from .harness.materials import collect_materials
 from .harness.strategies import case_assignments, reviewed_origins, strategy_labels
 from .harness.performance import measurement_matrix
 from .harness.projections import build_comparison_groups
 from .harness.native_activity import native_activity
-from .harness.tilelang_history import add_tilelang_bench_phases, collect_native_runs, knowledge_activity, native_project
-from .harness.whitebox import localize_registered_strategies, project_strategy_report
+from .harness.tilelang_history import (add_tilelang_bench_phases, collect_native_runs, knowledge_activity,
+                                       native_project, number_versions)
+from .harness.whitebox import _groups, attach_launch_failures, localize_registered_strategies, planned_groups, project_strategy_report
 from .harness.timeline import extract_harness_timeline
 from .renderer import VIEWER_ASSETS_SIG, render_html, write_html_atomic
 from .store import TraceStore, atomic_write_json, sha256_file, utc_now
@@ -141,7 +143,7 @@ def find_harness_managed_trace_conflict(
 
     project = resolved_base.parent
     if (resolved_base.name == "tracing" and project.parent.name == ".tilelang-harness"
-            and target_tid == f"harness-{project.name}" and not (project / "project.json").exists()):
+            and target_tid in (f"harness-{project.name}", f"live-{project.name}") and not (project / "project.json").exists()):
         index = project / "search/tree.json"
         if native_project(project):
             return dict(project_id=project.name, project_dir=str(project),
@@ -348,7 +350,7 @@ def sync_harness_project(
             trace_id=eff_trace_id,
             workspace_root=workspace_root,
         )
-    with _sync_trace_lock(trace_store.trace_dir):
+    with _sync_trace_lock(trace_store.trace_dir), history_projection():
         return _sync_harness_project_locked(
             resolved_project_dir=resolved_project_dir,
             workspace_root=workspace_root,
@@ -655,7 +657,7 @@ def _sync_harness_project_locked(
             node_info = nodes.get(node_id) or {}
             node_hyp = str(node_info.get("hypothesis") or "").strip()
             node_scope = str(node_info.get("scope") or "").strip()
-            cand_prose = _extract_prose_summary(cand_body)
+            cand_prose = cinfo.get("summary") or cand_fields.get("summary") or _extract_prose_summary(cand_body)
             cand_first_line = next((ln.strip() for ln in cand_prose.splitlines() if ln.strip()), "")
             idea_parts = [p for p in (node_hyp, f"范围: {node_scope}" if node_scope else "") if p]
             cand_idea = "\n".join(idea_parts)
@@ -761,7 +763,7 @@ def _sync_harness_project_locked(
                 "source": list(src_files),
                 "source_sha256": cand_source_sha.get(cand_id),
                 "manifest_path": manifest_ref["path"],
-                "description": cinfo.get("summary") or cand_prose,
+                "description": cand_prose,
                 "source_gaps": cinfo.get("source_gaps", []),
                 "parents": cinfo.get("parents", [parent_cand] if parent_cand else []),
                 "assignments": case_assignments(workspace_root, resolved_project_dir, cand_fields,
@@ -775,7 +777,7 @@ def _sync_harness_project_locked(
                 src_content_sig = ",".join(
                     f"{p}:{sha256_file(workspace_root / physical)}" for p, physical in src_files.items()
                 )
-            src_rev = _short_digest(f"{src_content_sig}:{manifest_ref['sha256']}")
+            src_rev = _short_digest(f"full-text:{src_content_sig}:{manifest_ref['sha256']}")
             cur_src_active = current_source_rev.get(src_source_key)
             cur_src_base = cur_src_active.split("#", 1)[0] if cur_src_active else None
             if source_warnings and cur_src_base != src_rev:
@@ -2091,6 +2093,25 @@ def _sync_harness_project_locked(
                 )
                 existing_ids.add(pr_ev_id)
 
+        if native:
+            # Live and offline destinations share display numbers, not trace event logs.
+            with _sync_trace_lock(trace_store.base_dir):
+                local = trace_store.base_dir.resolve() == resolved_project_dir / "tracing"
+                suffix = "" if local else "-" + _short_digest(str(resolved_project_dir))
+                index = trace_store.base_dir / f"candidate-index{suffix}.json"
+                if index.is_symlink():
+                    raise ValueError("invalid candidate index path")
+                versions = _read_json(index, "candidate index") if index.exists() else {}
+                old_index = json.dumps(versions, sort_keys=True)
+                collect_native_runs(resolved_project_dir, runs, candidates_view, run_records, trace_store,
+                                    whitebox=True, versions=versions)
+                number_versions(candidates_view, versions)
+                if json.dumps(versions, sort_keys=True) != old_index:
+                    atomic_write_json(index, versions)
+        else:
+            collect_native_runs(resolved_project_dir, runs, candidates_view, run_records, trace_store, light=light)
+        matrix = measurement_matrix(resolved_project_dir, candidates_view) if native or light else None
+
         # Reconcile snapshot-only `tree["best"]` (including A -> B -> A and clearing `best`)
         # against the currently projected promotion state in the trace.
         tree_best = tree.get("best")
@@ -2108,6 +2129,11 @@ def _sync_harness_project_locked(
                     str(tree_best.get("run_id") or ""),
                     str(tree_best.get("reason") or ""),
                 )
+
+        if matrix:
+            best = next((row for row in matrix["rows"] if row.get("current_best")), None)
+            if best:
+                desired_prom = best["candidate_id"], best["run"], "best.json · " + best["evaluation_id"]
 
         current_prom: Optional[Tuple[str, str, str]] = None
         sync_prom_seq = 0
@@ -2149,9 +2175,40 @@ def _sync_harness_project_locked(
                 )
                 existing_ids.add(set_ev_id)
 
-    collect_native_runs(resolved_project_dir, runs, candidates_view, run_records, trace_store,
-                        light=light, whitebox=whitebox)
-    if whitebox:
+    live_candidates = native
+    strategy_warning = None
+    plans = resolved_project_dir / "plans.json"
+    if native and plans.is_file():
+        groups = []
+        try:
+            if plans.resolve() != plans:
+                raise ValueError("invalid plans path")
+            groups = planned_groups(candidates_view, json.loads(plans.read_bytes()))
+            path = resolved_project_dir / "tracing/strategy-report.json"
+            report = strategy_report
+            if report is None and path.is_file() and path.resolve() == path:
+                report = json.loads(path.read_bytes())
+            if report is not None:
+                localize_registered_strategies(groups, report)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            strategy_warning = str(exc)
+        strategy_nodes_out = project_strategy_report(candidates_view, trace_store, groups=groups)
+    elif native and strategy_report is None:
+        path = resolved_project_dir / "tracing/strategy-report.json"
+        try:
+            if path.resolve() != path:
+                raise ValueError("invalid strategy report path")
+            report = json.loads(path.read_bytes()) if path.is_file() else None
+            groups = _groups(candidates_view, report)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            # Continue projecting new code while the optional report is rewritten.
+            strategy_warning = str(exc)
+            groups = []
+            if isinstance(exc, (OSError, json.JSONDecodeError)):
+                groups = [dict(node) for node in (prev_oh or {}).get("strategy_nodes", [])
+                          if set(node["candidate_ids"]).issubset(candidates_view)]
+        strategy_nodes_out = project_strategy_report(candidates_view, trace_store, groups=groups)
+    elif native:
         strategy_nodes_out = project_strategy_report(candidates_view, trace_store, strategy_report)
     elif strategy_report is not None:
         localize_registered_strategies(strategy_nodes_out, strategy_report)
@@ -2189,7 +2246,10 @@ def _sync_harness_project_locked(
     tl_warnings.extend(add_tilelang_bench_phases(resolved_project_dir, execution_timeline, checked_at=sync_checked_at, candidates=candidates_view))
     if resolved_project_dir.parent.name == ".tilelang-harness":
         execution_timeline["native_activity"] = native_activity(resolved_project_dir)
-    execution_timeline["knowledge_activity"] = knowledge_activity(resolved_project_dir, candidates_view, nodes)
+    citation_nodes = {n["id"]: n for n in strategy_nodes_out if n.get("mode") == "registered"} if native else nodes
+    if native:
+        attach_launch_failures(citation_nodes, execution_timeline.get("native_activity", {}).get("spans", []))
+    execution_timeline["knowledge_activity"] = knowledge_activity(resolved_project_dir, candidates_view, citation_nodes)
     execution_timeline["missing_timeline_runs"] = sorted(
         path.parent.name for path in (resolved_project_dir / "runs").glob("*/RESULT.md")
         if path.is_file() and path.resolve() == path and path.parent.name not in runs)
@@ -2243,9 +2303,18 @@ def _sync_harness_project_locked(
             "warnings": knowledge_warnings,
         },
         "comparison_groups": comparison_groups_out,
-        "tilelang_measurements": measurement_matrix(resolved_project_dir, candidates_view),
+        "tilelang_measurements": matrix if matrix is not None else measurement_matrix(resolved_project_dir, candidates_view),
         "execution_timeline": execution_timeline,
     }
+    if native or light:
+        from .harness.search_feedback import join_feedback
+        join_feedback(resolved_project_dir, candidates_view, strategy_nodes_out)
+    if live_candidates:
+        operator_harness_view["live_candidates"] = True
+        if strategy_warning:
+            operator_harness_view["strategy_warning"] = strategy_warning
+            knowledge_warnings.append(dict(kind="strategy_report", severity="warning",
+                                           message=f"策略报告未能更新 · {strategy_warning}"))
     oh_content_sig = _short_digest(
         json.dumps(_strip_volatile_timestamps(operator_harness_view), sort_keys=True, ensure_ascii=False)
     )

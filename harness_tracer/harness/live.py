@@ -1,6 +1,7 @@
 """Follow mutable Harness inputs and expose provisional worker progress only in the live view."""
 import json
 import math
+import re
 from pathlib import Path
 import time
 
@@ -41,6 +42,7 @@ def _discrepancies(tree, dag, project_dir):
         "candidates": (sorted(tree.get("candidates", {})), sorted(candidates)),
     }
     if tree.get("schema") == "tilelang-harness/search@1":
+        checks.pop("promoted")
         checks.pop("runs")  # Measurements live in append-only histories.
     elif project_dir.parent.name == ".tilelang-harness":
         # Native histories can coexist with the Autopilot ledger. Check its registered
@@ -115,7 +117,10 @@ class HarnessPreview:
     def __init__(self, store, binding):
         self.store = store
         self.project = Path(binding["project_dir"])
+        self.bound_trace = binding.get("trace_id", "harness-" + self.project.name)
         self.tree = self.project / "search/tree.json"
+        self.live_candidates = native_project(self.project)
+        self.strategy = self.project / "tracing/strategy-report.json"
         self.command = self.config().get("command")
         self.signature = None
         self.sources = set()
@@ -125,15 +130,19 @@ class HarnessPreview:
     def config(self):
         manifest = self.project / "project.json"
         if not manifest.exists() and native_project(self.project):
-            return {"enabled": True}
+            return {"enabled": True, "trace_id": self.bound_trace}
         if not manifest.exists() and _file(self.tree):
             if json.loads(self.tree.read_bytes()).get("schema") == "tilelang-harness/search@1":
-                return {"enabled": True}
+                return {"enabled": True, "trace_id": self.bound_trace}
         return json.loads(manifest.read_bytes()).get("tracing") or {}
 
     def inputs(self):
         paths = {self.tree, self.project / "project.json", self.project / "captions.zh-CN.json"}
-        for pattern in ("runs/*/history.jsonl", "runs/*/host-events/*.json", "host-sessions/*.jsonl", "supervision/*/timeline.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
+        if self.live_candidates:
+            paths.add(self.strategy)
+            paths.add(self.project / "plans.json")
+        paths.update(self.project / name for name in ("best.json", "group_best.json", "baseline.json", "spec.json"))
+        for pattern in ("runs/*/history.jsonl", "runs/*/feedback/*.json", "runs/*/host-capture.jsonl", "runs/*/host-events/*.json", "host-sessions/*.jsonl", "host-sessions/*.tools.json", "clock-alignments/*.json", "supervision/*/timeline.jsonl", "runs/*/RESULT.md", "runs/*/TASK.md", "deliveries/*/DELIVERY.md", "*.md"):
             paths.update(p for p in self.project.glob(pattern) if _file(p))
         return tuple(_stat(p) for p in sorted(paths | self.sources))
 
@@ -148,6 +157,7 @@ class HarnessPreview:
                 or json.loads(descriptor.read_bytes()).get("port") != port):
             return {"state": "inactive"}
         native = not (self.project / "project.json").exists() and native_project(self.project)
+        self.live_candidates = native
         if not native and not _file(self.tree):
             return {"state": "missing_tree" if self.store.meta_path.exists() else "awaiting_first_sync"}
         inputs = self.inputs()
@@ -157,12 +167,19 @@ class HarnessPreview:
             return self.health
         try:
             tree_bytes = None if native else self.tree.read_bytes()
-            sync_harness_project(self.project, self.store, self.store.trace_id)
+            sync_harness_project(self.project, self.store, self.store.trace_id,
+                                 whitebox=self.live_candidates)
             dag = build_dag(self.store)
             view = dag["operator_harness"]
             # Track referenced mutable raw measurements as well as the RESULT that names them.
             sources = {ws / b["source"] for c in view["candidates"].values()
                        for b in c.get("unaccepted_measurements", [])}
+            # Missing blobs can arrive after history during remote sync.
+            for candidate in view["candidates"].values():
+                for sha in (candidate.get("source_identity") or candidate.get("files") or {}).values():
+                    if isinstance(sha, str) and re.fullmatch("[a-f0-9]{64}", sha):
+                        sources.update((self.project / "snapshots" / sha[:12] / sha,
+                                        self.project / "sources" / sha))
             sources.update(ws / m["path"] for m in view.get("materials", []) if m.get("path"))
             for report in self.project.glob("runs/*/RESULT.md"):
                 if not _file(report):
@@ -178,13 +195,15 @@ class HarnessPreview:
             if self.inputs() != inputs or (self.tree.read_bytes() if _file(self.tree) else None) != tree_bytes:
                 return {"state": "updating"}
             self.sources = {p for p in sources if p.is_relative_to(self.project) and p.resolve() == p}
+            if view.get("strategy_warning"):
+                issues.append(dict(field="strategy-report", error=view["strategy_warning"]))
             if issues:
                 self.report("projection_mismatch", issues)
             else:
                 self.health = {"state": "current"}
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self.report("sync_error", [dict(error=str(exc))])
-        self.signature = self.inputs(), tuple(_stat(p) for p in outputs)
+        self.signature = inputs, tuple(_stat(p) for p in outputs)
         self.retry_at = float("inf") if self.health["state"] == "current" else time.monotonic() + 30
         return self.health
 

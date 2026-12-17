@@ -666,7 +666,7 @@ class TraceStore:
         kind: str = "file",
         label: Optional[str] = None,
         copy_if_small: bool = False,
-        max_copy_bytes: int = 65536,
+        max_copy_bytes: Optional[int] = 65536,
     ) -> Dict[str, Any]:
         """Reference an external file by path + sha256 without copying large dumps."""
         p = Path(path_str)
@@ -681,7 +681,12 @@ class TraceStore:
             digest = sha256_file(resolved)
             ref["size"] = size
             ref["sha256"] = digest
-            if copy_if_small and size <= max_copy_bytes:
+            if copy_if_small and max_copy_bytes is None:
+                # Harness source imports may exceed the ordinary attachment budget.
+                with resolved.open("rb") as source:
+                    if b"\x00" in source.read(4096):
+                        return ref
+            if copy_if_small and (max_copy_bytes is None or size <= max_copy_bytes):
                 self.artifacts_dir.mkdir(parents=True, exist_ok=True)
                 snap_name = f"snap-{digest[:12]}-{resolved.name}"
                 snap_path = self.artifacts_dir / snap_name

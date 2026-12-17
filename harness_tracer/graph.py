@@ -3,6 +3,7 @@
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 import difflib
+import hashlib
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -42,8 +43,6 @@ def _merge_intervals(intervals: List[Tuple[float, float]]) -> List[Tuple[float, 
 
 
 LONG_IDLE_PAUSE_S = 300.0
-MAX_INLINE_CODE_CHARS = 32_768
-MAX_INLINE_DIFF_CHARS = 32_768
 
 
 def _norm_code_path(path: str, workspace_root: Optional[Path] = None) -> str:
@@ -94,7 +93,7 @@ def _count_unified_diff_lines(lines: List[str]) -> Tuple[int, int]:
     return added, removed
 
 
-def _read_artifact_text(store: TraceStore, snap_name: Optional[str]) -> Optional[str]:
+def _read_artifact_text(store: TraceStore, snap_name: Optional[str], digest=None) -> Optional[str]:
     if not snap_name or not store.trace_id:
         return None
     try:
@@ -105,15 +104,11 @@ def _read_artifact_text(store: TraceStore, snap_name: Optional[str]) -> Optional
         raw = snap_path.read_bytes()
     except OSError:
         return None
+    if digest and hashlib.sha256(raw).hexdigest() != digest:
+        return None
     if b"\x00" in raw[:4096]:
         return None
     return raw.decode("utf-8", errors="replace")
-
-
-def _truncate_text(text: str, limit: int) -> Tuple[str, bool]:
-    if len(text) <= limit:
-        return text, False
-    return text[:limit], True
 
 
 def _find_ancestor_code_snapshot(
@@ -620,6 +615,17 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
     meta = store.load_meta()
     explicit_timing_only = meta.get("timing_mode") == "explicit_spans_only"
     events = store.load_events()
+    event_count = len(events)  # Keep the full log watermark when retiring legacy identities.
+    view = meta.get("operator_harness") or {}
+    if isinstance(view, dict) and view.get("live_candidates"):
+        # Retain the append-only log but retire pre-generation native identities
+        # from the materialized DAG, including their old code inheritance edges.
+        stale = {ev.get("attempt_id") for ev in events
+                 if str(ev.get("event_id")).startswith("oh:native:")
+                 and ev.get("attempt_id") not in view["candidates"]}
+        if stale:
+            events = [ev for ev in events if ev.get("attempt_id") not in stale
+                      and str(ev.get("source")) not in stale and str(ev.get("target")) not in stale]
     active_runs = read_active_runs(store)
     active_attempts = {run.get("attempt_id") for run in active_runs}
 
@@ -1656,8 +1662,11 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
     recorded_paths_by_att: Dict[str, Set[str]] = {}
     basenames_by_att: Dict[str, Dict[str, List[str]]] = {}
     notes_by_att: Dict[str, List[Dict[str, Any]]] = {}
+    harness_candidates = (meta.get("operator_harness") or {}).get("candidates", {})
+    native_paths = {}
     for att in attempts_list:
         aid = att["id"]
+        sources = dict(harness_candidates.get(aid, {}).get("source_snapshots") or {})
         file_snaps: Dict[str, Dict[str, Any]] = {}
         rec_paths: Set[str] = set()
         notes: List[Dict[str, Any]] = []
@@ -1665,6 +1674,10 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
             if it.get("superseded"):
                 continue
             it_arts = it.get("artifacts") or []
+            for artifact in it_arts:
+                if (isinstance(artifact, dict) and artifact.get("kind") == "source"
+                        and artifact.get("snapshot") and isinstance(artifact.get("sha256"), str)):
+                    sources[artifact["sha256"]] = artifact["snapshot"]
             code_arts = [a for a in it_arts if isinstance(a, dict) and a.get("kind") == "code_snapshot"]
             if it.get("primitive") == "write_kernel" or code_arts:
                 notes.append(
@@ -1681,17 +1694,29 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                 norm_p = _norm_code_path(raw_path, store.workspace_root)
                 if norm_p:
                     rec_paths.add(norm_p)
-                    if a.get("snapshot"):
+                    snapshot = a.get("snapshot") or sources.get(a.get("sha256"))
+                    if snapshot:
                         file_snaps[norm_p] = {
                             "path": raw_path,
                             "norm_path": norm_p,
-                            "snapshot": str(a["snapshot"]),
+                            "snapshot": str(snapshot),
+                            "verify": a.get("sha256"),
                             "sha256": str(a.get("sha256") or ""),
                         }
                     else:
                         # Latest revision of this path was not copied (e.g. >512KiB or --no-snapshot);
                         # drop any earlier stale snapshot so descendants never diff against outdated code.
                         file_snaps.pop(norm_p, None)
+        # Native bench artifacts are content-addressed. Recover every logical path,
+        # including different files with identical bytes, without reading the worktree.
+        identity = harness_candidates.get(aid, {}).get("source_identity")
+        if isinstance(identity, dict) and identity and not rec_paths:
+            native_paths[aid] = identity
+            for path, digest in identity.items():
+                rec_paths.add(path)
+                if isinstance(digest, str) and digest in sources:
+                    file_snaps[path] = dict(path=path, norm_path=path, snapshot=sources[digest],
+                                            sha256=digest, verify=digest)
         snapshots_by_att[aid] = file_snaps
         recorded_paths_by_att[aid] = rec_paths
         bidx: Dict[str, List[str]] = defaultdict(list)
@@ -1712,27 +1737,40 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
         total_removed = 0
 
         for norm_p, snap in file_snaps.items():
-            cur_text = _read_artifact_text(store, snap["snapshot"])
+            cur_text = _read_artifact_text(store, snap["snapshot"], snap.get("verify"))
             if cur_text is None:
                 continue
             cur_lines = cur_text.splitlines()
-            base_aid, base_snap = _find_ancestor_code_snapshot(
-                aid,
-                norm_p,
-                code_parents_by_att,
-                snapshots_by_att,
-                recorded_paths_by_att,
-                basenames_by_att,
-                allow_single_file_fallback=(len(rec_paths) == 1),
-            )
+            if aid in native_paths:
+                # Only compare exact paths in a direct parent. A missing blob is
+                # never evidence that a similarly named file was renamed.
+                # Every path, including additions and removals, uses one comparison base.
+                base_aid = primary_code_parent
+                base_snap = snapshots_by_att.get(base_aid, {}).get(norm_p)
+            else:
+                base_aid, base_snap = _find_ancestor_code_snapshot(
+                    aid,
+                    norm_p,
+                    code_parents_by_att,
+                    snapshots_by_att,
+                    recorded_paths_by_att,
+                    basenames_by_att,
+                    allow_single_file_fallback=(len(rec_paths) == 1),
+                )
             status = "added"
             added = len(cur_lines)
             removed = 0
             diff_text = ""
-            diff_truncated = False
             base_snapshot_name = None
             base_path = base_snap["path"] if base_snap else None
             cross_path = bool(base_snap and base_snap.get("norm_path") != norm_p)
+            if aid in native_paths and not base_snap:
+                if (norm_p in recorded_paths_by_att.get(primary_code_parent, set())
+                        or (primary_code_parent and primary_code_parent not in native_paths)):
+                    status, added = "base_unavailable", 0
+                elif primary_code_parent:
+                    patch = difflib.unified_diff([], cur_lines, "/dev/null", norm_p, lineterm="")
+                    diff_text = "\n".join(patch)
             if base_aid and base_snap:
                 base_snapshot_name = base_snap["snapshot"]
                 from_header = f"{base_aid}/{base_snap['path']}"
@@ -1742,7 +1780,9 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                     added = 0
                     removed = 0
                 else:
-                    base_text = _read_artifact_text(store, base_snap["snapshot"])
+                    base_text = _read_artifact_text(store, base_snap["snapshot"], base_snap.get("verify"))
+                    if base_text is None:
+                        status, added = "base_unavailable", 0
                     if base_text is not None:
                         diff_lines = list(
                             difflib.unified_diff(
@@ -1767,8 +1807,7 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                                 ]
                         else:
                             status = "modified"
-                        diff_text, diff_truncated = _truncate_text("\n".join(diff_lines), MAX_INLINE_DIFF_CHARS)
-            content_inline, content_truncated = _truncate_text(cur_text, MAX_INLINE_CODE_CHARS)
+                        diff_text = "\n".join(diff_lines)
             total_added += added
             total_removed += removed
             files_out.append(
@@ -1784,15 +1823,29 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                     "added": added,
                     "removed": removed,
                     "diff": diff_text,
-                    "diff_truncated": diff_truncated,
-                    "content": content_inline,
-                    "content_truncated": content_truncated,
+                    "diff_truncated": False,
+                    "content": cur_text,
+                    "content_truncated": False,
                 }
             )
 
+        if aid in native_paths and primary_code_parent in native_paths:
+            for path in sorted(native_paths[primary_code_parent].keys() - native_paths[aid].keys()):
+                old = snapshots_by_att[primary_code_parent].get(path)
+                if not old:
+                    continue
+                text = _read_artifact_text(store, old["snapshot"], old["verify"])
+                if text is None:
+                    continue
+                lines = text.splitlines()
+                patch = difflib.unified_diff(lines, [], path, "/dev/null", lineterm="")
+                diff = "\n".join(patch)
+                total_removed += len(lines)
+                files_out.append(dict(path=path, status="removed", base_attempt_id=primary_code_parent,
+                                      added=0, removed=len(lines), diff=diff, diff_truncated=False))
         # Fallback: if no explicit code snapshots were captured, expose any git diff patch captured on this attempt.
         comparison_label = primary_code_parent
-        if not files_out:
+        if not files_out and aid not in native_paths:
             git_diff_art = (att.get("git") or {}).get("diff_artifact")
             if isinstance(git_diff_art, dict) and git_diff_art.get("path"):
                 patch_name = str(git_diff_art["path"])
@@ -1800,7 +1853,6 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                 if patch_text:
                     patch_lines = patch_text.splitlines()
                     added, removed = _count_unified_diff_lines(patch_lines)
-                    diff_inline, diff_truncated = _truncate_text(patch_text, MAX_INLINE_DIFF_CHARS)
                     total_added += added
                     total_removed += removed
                     comparison_label = "git HEAD"
@@ -1814,8 +1866,8 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
                             "status": "git_diff",
                             "added": added,
                             "removed": removed,
-                            "diff": diff_inline,
-                            "diff_truncated": diff_truncated,
+                            "diff": patch_text,
+                            "diff_truncated": False,
                             "content": "",
                             "content_truncated": False,
                         }
@@ -1887,11 +1939,14 @@ def build_dag(store: TraceStore) -> Dict[str, Any]:
             **global_usage,
             "by_model": usage_by_model,
         },
-        "event_count": len(events),
+        "event_count": event_count,
         "active_runs": active_runs,
     }
     if isinstance(meta.get("operator_harness"), dict):
         harness = meta["operator_harness"]
+        if harness.get("live_candidates") and harness.get("tilelang_measurements"):
+            from .harness.original import original_versions
+            harness = dict(harness, baseline_view=original_versions(harness, attempts_list))
         dag_out["operator_harness"] = harness
         # An accepted run can produce multiple candidates, but only its selected
         # candidate receives the acceptance event. Close the registration-only

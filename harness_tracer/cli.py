@@ -332,6 +332,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("capabilities", parents=[common], help="Check the installed viewer and supported formats")
+    sp = sub.add_parser("whitebox", parents=[common], help="Render a standalone whitebox@1 JSON file")
+    sp.add_argument("input", help="Snapshot file, or - for stdin")
+    sp.add_argument("--output", type=Path, default=Path("index.html"))
+    sp.add_argument("--meta", type=Path)
+    sp.add_argument("--strategy-report", type=Path)
+    sp.add_argument("--live", action="store_true")
+    sp.add_argument("--port", type=int, default=0)
+
     # init
     sp = sub.add_parser("init", parents=[common], help="Initialize a new trace session")
     sp.add_argument("title", help="Trace title (e.g., 'GEMM FP16 optimization')")
@@ -690,6 +699,20 @@ def _guard_harness_managed_trace_write(store: TraceStore, command: str) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "capabilities":
+        # Import the reader and load all packaged assets before advertising support.
+        from .whitebox import SCHEMA
+        from .viewer.render import VIEWER_ASSETS_SIG, _load_bundle
+        info = {"version": __version__, "assets": {"offline": VIEWER_ASSETS_SIG, "live": _load_bundle(True)[3]},
+                "whitebox": {"schemas": [SCHEMA], "offline": True, "live": True}}
+        print(json.dumps(info) if args.json else f"harness-tracer {__version__}  {SCHEMA} (offline, live)")
+        return 0
+    if args.command == "whitebox":
+        from .whitebox import run
+        try:
+            return run(args)
+        except (KeyError, TypeError, OSError, ValueError) as exc:
+            parser.error(str(exc))
     store = TraceStore(base_dir=args.dir, trace_id=args.trace)
     actor = args.actor
 

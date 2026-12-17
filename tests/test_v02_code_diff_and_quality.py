@@ -617,5 +617,3 @@ def test_cross_path_parent_child_diff_fallback_and_guards(tmp_path: Path, monkey
     by_id3 = {a["id"]: a for a in build_dag(store)["attempts"]}
     assert by_id3["A14"]["code_changes"]["files"][0]["status"] == "added"
     assert by_id3["A14"]["code_changes"]["files"][0]["base_attempt_id"] is None
-
-

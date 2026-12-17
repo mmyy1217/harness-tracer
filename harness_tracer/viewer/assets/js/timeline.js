@@ -397,8 +397,8 @@ function renderTimelineEngine(el, opts, config) {
   const padL = 12;
   const padR = 40;
   const compressedCount = rawSegs.filter(sg => sg.compressed).length;
-  const minBreakW = config.compactGaps ? 38 : 28;
-  const maxBreakW = config.compactGaps && compressedCount ? Math.max(minBreakW, vpW * 0.4 / compressedCount) : 50;
+  const minBreakW = config.compactGaps ? 6 : 28;
+  const maxBreakW = config.compactGaps && compressedCount ? Math.max(minBreakW, vpW * 0.18 / compressedCount) : 50;
   const breakW = Math.min(50, maxBreakW, Math.max(minBreakW, Math.round(50 * Math.min(1, state.tlZoom))));
   const reservedBreakW = compressedCount * breakW;
   const availLinearW = Math.max(60, (vpW - padL - padR) * state.tlZoom - reservedBreakW);
@@ -415,32 +415,35 @@ function renderTimelineEngine(el, opts, config) {
   const endX = axisSegs.length ? axisSegs[axisSegs.length - 1].x1 : padL;
   const trackW = Math.max(vpW, Math.ceil(endX + padR));
 
+  // Segments are monotone on both axes, even with compressed gaps.
+  function lowerBound(segments, field, value) {
+    let lo = 0, hi = segments.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (segments[mid][field] < value) lo = mid + 1;
+      else hi = mid;
+    }
+    return segments[lo];
+  }
+
   function timeToX(ms) {
     if (!axisSegs.length || ms <= minMs) return startX;
     if (ms >= maxMs) return endX;
-    for (const sg of axisSegs) {
-      if (ms >= sg.s && ms <= sg.e) {
-        const frac = (sg.e > sg.s) ? (ms - sg.s) / (sg.e - sg.s) : 0;
-        return sg.x0 + frac * sg.w;
-      }
-    }
-    return endX;
+    const sg = lowerBound(axisSegs, 'e', ms);
+    return sg.x0 + (sg.e > sg.s ? (ms - sg.s) / (sg.e - sg.s) : 0) * sg.w;
   }
 
   function xToTime(x) {
     if (!axisSegs.length || x <= startX) return minMs;
     if (x >= endX) return maxMs;
-    for (const sg of axisSegs) {
-      if (x >= sg.x0 && x <= sg.x1) {
-        const frac = (sg.w > 0) ? (x - sg.x0) / sg.w : 0;
-        return sg.s + frac * (sg.e - sg.s);
-      }
-    }
-    return maxMs;
+    const sg = lowerBound(axisSegs, 'x1', x);
+    return sg.s + (sg.w > 0 ? (x - sg.x0) / sg.w : 0) * (sg.e - sg.s);
   }
 
+  const breaks = axisSegs.filter(sg => sg.compressed);
   function spanCrossesBreak(sMs, eMs) {
-    return axisSegs.some(sg => sg.compressed && sg.s >= sMs && sg.e <= eMs);
+    const gap = lowerBound(breaks, 's', sMs);
+    return gap && gap.e <= eMs;
   }
 
   state.tlAxis = { minMs, maxMs, totalSpanSec, axisSegs, allSpans, startX, endX, trackW, vpW, pxPerSec, timeToX, xToTime, compressGaps };
@@ -457,7 +460,7 @@ function renderTimelineEngine(el, opts, config) {
   for (const sg of axisSegs) {
     if (sg.compressed) {
       breakBands.push(sg);
-      lastTickX = sg.x1;
+      if (sg.w >= 36) lastTickX = sg.x1;
       continue;
     }
     const firstMultiple = Math.ceil((sg.s - minMs) / tickStepMs) * tickStepMs;
@@ -478,11 +481,11 @@ function renderTimelineEngine(el, opts, config) {
     return `data-tl-head="${esc(head)}" data-tl-body="${esc(body)}" data-tl-break-mid="${midMs}"`;
   }
 
-  const rulerTicks = gridTicks.filter(t => !breakBands.some(sg => t.x < sg.x1 + 6 && t.x + 62 > sg.x0));
+  const rulerTicks = gridTicks.filter(t => !breakBands.some(sg => sg.w >= 36 && t.x < sg.x1 + 6 && t.x + 62 > sg.x0));
   const rulerHtml =
     rulerTicks.map(t => `<div class="tl-tick" style="left:${t.x.toFixed(1)}px">${esc(t.label)}</div>`).join('') +
     breakBands.map(sg =>
-      `<div class="tl-break-head" style="left:${sg.x0.toFixed(1)}px;width:${sg.w.toFixed(1)}px" ${breakTipAttrs(sg)}>${esc(fmtDur(sg.dtSec))}</div>`
+      `<div class="tl-break-head${sg.w < 36 ? ' narrow' : ''}" style="left:${sg.x0.toFixed(1)}px;width:${sg.w.toFixed(1)}px" ${breakTipAttrs(sg)}>${sg.w >= 36 ? esc(fmtDur(sg.dtSec)) : ''}</div>`
     ).join('') +
     `<div id="tl-hover-tag" class="tl-hover-tag" style="display:none"></div>` +
     `<div id="tl-playhead-cap" class="tl-playhead-cap" style="display:none"><div class="tl-playhead-head"></div><div class="tl-playhead-stem"></div><div class="tl-playhead-tag"></div></div>`;
@@ -534,6 +537,8 @@ function renderTimelineEngine(el, opts, config) {
     scrollerEl.appendChild(bottomEl);
   }
   toolbarEl.innerHTML = toolbarHtml;
+  el.querySelector('.tool-clocks')?.remove();
+  if (config.toolGrid) toolbarEl.insertAdjacentHTML('afterend','<div class="tool-clocks">'+config.toolGrid+'</div>');
   gridWrapEl.style.width = `${TL_SESSION_W + trackW}px`;
   gridWrapEl.innerHTML = gridInnerHtml;
   if (bottomEl) {
@@ -799,8 +804,8 @@ function nativeActivityHtml(tl, separateBench, alignedSessions) {
       const detail = [Number.isFinite(a) ? fmtClock(a) : '开始时间未知', Number.isFinite(b) ? fmtClock(b) : '结束时间未知'].join(' → ');
       return '<tr><td>'+esc(label)+'</td><td style="width:45%"><div style="position:relative;height:12px"><i style="position:absolute;background:#487e89;height:100%;min-width:2px;left:'+pos(start)+';width:'+((end-start)*100/Math.max(1,hi-lo)).toFixed(3)+'%"></i></div></td><td>'+esc(detail)+'</td></tr>';
     }).join('');
-    const source = items.some(item => item.source === 'codex_exec') ? viewerText('Codex 工具轨迹 · 启动器接收时间', 'Codex tools · launcher receipt time') : viewerText('活动时间线', 'Activity timeline');
-    result += '<details open><summary>'+source+' · '+esc(domain)+'</summary><table><caption>'+esc(fmtClock(lo))+' → '+esc(fmtClock(hi))+'</caption><tbody>'+rows+'</tbody></table></details>';
+    const source = items.some(item => launcherName(item)) ? viewerText('Agent 工具轨迹 · 启动器接收时间', 'Agent tools · launcher receipt time') : viewerText('活动时间线', 'Activity timeline');
+    result += (items.some(s => launcherName(s)) ? '<details>' : '<details open>')+'<summary>'+source+' · '+esc(domain)+'</summary><table><caption>'+esc(fmtClock(lo))+' → '+esc(fmtClock(hi))+'</caption><tbody>'+rows+'</tbody></table></details>';
   }
   const gaps = evidence.gaps || [];
   if (gaps.length) result += `<details><summary>${viewerText('采集缺口', 'Capture gaps')} (${gaps.length})</summary>`+gaps.map(g =>
@@ -808,18 +813,22 @@ function nativeActivityHtml(tl, separateBench, alignedSessions) {
   return result;
 }
 
+function launcherName(span) {
+  return ({codex_exec:'Codex', pi_exec:'Pi', claude_exec:'Claude Code', agy_exec:'Agy'})[span.source];
+}
+
 function codexTimelineRows(spans, domains, allSpans) {
   const sessions = new Map();
   for (const span of spans) {
-    if (span.source !== 'codex_exec' || !domains.has(span.clock_domain) || !span.session_id) continue;
+    if (!launcherName(span) || !domains.has(span.clock_domain) || !span.session_id) continue;
     const start = Date.parse(span.started_at), end = Date.parse(span.ended_at);
     if (!Number.isFinite(start) && !Number.isFinite(end)) continue;
     if (Number.isFinite(start) && Number.isFinite(end) && end < start) continue;
     const startMs = Number.isFinite(start) ? start : end;
     const endMs = Number.isFinite(end) ? end : startMs;
     const label = span.command?.join(' ') || codexActivityLabels[span.activity] || span.tool;
-    const row = {...span, startMs, endMs, label, layer: 'codex_exec', isPoint: startMs === endMs,
-      sweepLabel: 'Codex · ' + label};
+    const row = {...span, startMs, endMs, label, layer: span.source, isPoint: startMs === endMs,
+      sweepLabel: launcherName(span)+' · ' + label};
     if (!sessions.has(span.session_id)) sessions.set(span.session_id, []);
     sessions.get(span.session_id).push(row);
     allSpans.push(row);
@@ -827,16 +836,16 @@ function codexTimelineRows(spans, domains, allSpans) {
   return {
     ids: new Set(sessions.keys()),
     rows: [...sessions].map(([id, entries]) => {
-      const ends = [];
-      for (const entry of entries.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)) {
-        const free = ends.findIndex(end => end <= entry.startMs);
-        entry.track = free < 0 ? ends.length : free;
-        ends[entry.track] = entry.endMs;
-      }
+      entries.sort((a,b) => a.startMs - b.startMs || a.endMs - b.endMs);
       return {renderRow(ctx, grid, width) {
+        // Pack in pixels so even millisecond calls stay individually selectable.
+        const ends = [];
         const bars = entries.map(entry => {
-          const x = ctx.timeToX(entry.startMs);
-          const w = Math.max(4, ctx.timeToX(entry.endMs) - x);
+          const x = Math.min(width - 6,ctx.timeToX(entry.startMs));
+          const w = Math.max(5, ctx.timeToX(entry.endMs) - x);
+          const free = ends.findIndex(end => end <= x);
+          entry.track = free < 0 ? ends.length : free;
+          ends[entry.track] = x+w+2;
           const outcomes = viewerText({returned:'已返回', failed:'失败', interrupted:'中断'}, {returned:'Returned', failed:'Failed', interrupted:'Interrupted'});
           const outcome = !entry.started_at ? viewerText('开始时间未知', 'Start unknown') : !entry.ended_at ? viewerText('结束时间未知', 'End unknown') :
             outcomes[entry.status] || viewerText('状态未知', 'Status unknown');
@@ -844,12 +853,33 @@ function codexTimelineRows(spans, domains, allSpans) {
           const detail = [viewerText('启动器接收时间', 'Launcher receipt time'), timing, outcome, entry.exit_code != null ? viewerText('退出码 ', 'Exit code ') + entry.exit_code : '',
             entry.duration_s != null ? fmtDur(entry.duration_s) : ''].filter(Boolean).join(' · ');
           const error = entry.status === 'failed' || entry.status === 'interrupted';
-          return `<div class="tl-bar source-codex ${entry.isPoint ? 'is-point' : ''} ${error ? 'tool-error' : ''}" style="left:${x}px;width:${w}px;top:${5+18*entry.track}px" data-tl-head="${esc(entry.label)}" data-tl-body="${esc(detail)}"><span class="tl-bar-text">${w >= 44 ? esc(entry.label) : ''}</span></div>`;
+          return `<div data-activity="${esc(entry.activity)}" class="tl-bar source-codex ${entry.isPoint ? 'is-point' : ''} ${error ? 'tool-error' : ''}" style="left:${x}px;width:${w}px;top:${5+18*entry.track}px" data-tl-head="${esc(entry.label)}" data-tl-body="${esc(detail)}"><span class="tl-bar-text">${w >= 44 ? esc(entry.label) : ''}</span></div>`;
         }).join('');
-        return `<div class="tl-row tl-compact-row"><div class="tl-session-cell tl-task-label" title="${viewerText('启动器接收时间', 'Launcher receipt time')} · ${esc(id)}">${viewerText('Codex 工具轨迹', 'Codex tools')} <small>${viewerText(`${entries.length} 次`, `${entries.length} calls`)}</small></div><div class="tl-lane tl-task-lane" style="width:${width}px;min-height:${Math.max(30, 9+18*ends.length)}px">${grid}${bars}</div></div>`;
+        return `<div class="tl-row tl-compact-row"><div class="tl-session-cell tl-task-label" title="${viewerText('启动器接收时间', 'Launcher receipt time')} · ${esc(id)}">${launcherName(entries[0])} ${viewerText('工具轨迹', 'tools')} <small>${viewerText(`${entries.length} 次`, `${entries.length} calls`)}</small></div><div class="tl-lane tl-task-lane" style="width:${width}px;min-height:${Math.max(30, 9+18*ends.length)}px">${grid}${bars}</div></div>`;
       }};
     }),
   };
+}
+
+// Uncalibrated hosts each get an independent ruler. Never add them to the
+// task sweep, cursor statistics or compressed gap calculation.
+function separateToolGrid(spans, aligned, width) {
+  const clocks = new Set(spans.filter(s => launcherName(s) && !aligned.has(s.session_id))
+    .map(s => s.clock_domain).filter(Boolean));
+  return [...clocks].map(clock => {
+    const calls = [];
+    const {rows} = codexTimelineRows(spans,new Set([clock]),calls);
+    if (!calls.length) return '';
+    const lo = Math.min(...calls.map(c => c.startMs));
+    const hi = Math.max(...calls.map(c => c.endMs));
+    const timeToX = t => 10+(width-20)*(t-lo)/Math.max(1,hi-lo);
+    const ticks = Math.max(2,Math.floor(width/120));
+    const ruler = Array.from({length:ticks+1},(_,i) =>
+      '<span>'+esc(fmtClock(lo+(hi-lo)*i/ticks))+'</span>').join('');
+    return `<section class="tool-clock"><div class="tool-ruler"><b title="${esc(clock)}">${viewerText('本机 · 独立时间轴','Host · independent clock')}</b><div style="width:${width}px">${ruler}</div></div>
+      ${rows.map(row=>row.renderRow({timeToX},'',width)).join('')}
+      <output>${viewerText('点击查看指令 · 蓝色 工具 · 紫色 编辑 · 绿色 评测 · 红色 异常 · 与下方设备时钟未校准','Click a call · Blue tools · Purple edits · Green benchmarks · Red errors · Clock not aligned with device')}</output></section>`;
+  }).join('');
 }
 
 function renderHarnessTimeline(el, tl, opts) {
@@ -861,7 +891,7 @@ function renderHarnessTimeline(el, tl, opts) {
   const workerClock = domains.size <= 1 && runs.length > 0 && runs.every(run => run.lifecycle_status === 'recorded'
     && !run.admitted_at && !run.ended_at) && !tl.session_evidence?.spans?.length;
   const nativeSpans = tl.native_activity?.spans || [];
-  const codexDomains = new Set(nativeSpans.filter(span => span.source === 'codex_exec').map(span => span.clock_domain));
+  const codexDomains = new Set(nativeSpans.filter(span => launcherName(span)).map(span => span.clock_domain));
   const onlyCodex = !runs.length && codexDomains.size === 1 && !tl.session_evidence?.spans?.length;
   const summary = tl.summary || {};
   const refEndMs = tl.reference_end_at ? Date.parse(tl.reference_end_at) : NaN;
@@ -1146,7 +1176,7 @@ function renderHarnessTimeline(el, tl, opts) {
           if (sp.isPoint) cls += ' is-point';
           if (hasBreak) cls += ' has-break';
 
-          return `<div class="${cls}" style="left:${x1.toFixed(2)}px;width:${w.toFixed(2)}px;top:${5 + 18 * bands.get(band(sp))}px;${bgStyle}" data-run-id="${esc(run.run_id)}" data-tl-head="${esc(tipHead)}" data-tl-body="${esc(tipBody)}"><span class="tl-bar-text">${esc(inlineTxt)}</span></div>`;
+          return `<div class="${cls}" style="left:${x1.toFixed(2)}px;width:${w.toFixed(2)}px;top:${5 + 18 * bands.get(band(sp))}px;${bgStyle}" data-run-id="${esc(run.run_id)}" data-tl-head="${esc(tipHead)}" data-tl-body="${esc(tipBody)}"><span class="tl-bar-text">${w>=32 ? esc(inlineTxt) : ''}</span></div>`;
         }).join('');
       }
 
@@ -1154,20 +1184,22 @@ function renderHarnessTimeline(el, tl, opts) {
         ? `<div class="tl-untimed-msg">${esc(timingStatusLabel(run.timing_status))}${run.ended_at ? ' · 终态于 ' + esc(fmtShortIso(run.ended_at)) : ''}（缺少可定位区间）</div>`
         : '';
 
+      const version = run.evaluated_candidate_id && candidateVersionLabel(run.evaluated_candidate_id, ohData(), run.run_id);
+      const shortId = version?.match(/^C[0-9]+ /)?.[0];
       return `<div class="tl-row tl-compact-row ${isSel ? 'selected' : ''}">
         <div class="tl-session-cell tl-task-label">
           <button type="button" class="tl-run-link" data-run-id="${esc(run.run_id)}" data-tl-head="${esc(run.run_id)}"
-            data-tl-body="${esc(hoverText)}" aria-label="${esc(run.run_id)} 详情" aria-description="${esc(hoverText)}">${esc(run.run_id)}</button>
+            data-tl-body="${esc(hoverText)}" aria-label="${esc(run.run_id)} 详情" aria-description="${esc(hoverText)}">${shortId ? `<b>${esc(shortId)}</b>` : ''}${esc(run.run_id)}</button>
           ${run.duration_s != null ? `<small>${esc(fmtDur(run.duration_s))}</small>` : ''}
         </div>
-        <div class="tl-lane tl-task-lane" style="width:${trackW}px;min-height:${Math.max(32, 9 + 18 * bands.size)}px">${bgGridHtml || ''}${barsHtml}${emptyLaneMsg}</div>
+        <div class="tl-lane tl-task-lane" style="width:${trackW}px;min-height:${Math.max(26, 9 + 18 * bands.size)}px">${bgGridHtml || ''}${barsHtml}${emptyLaneMsg}</div>
       </div>`;
     },
   }));
   const codex = codexTimelineRows(nativeSpans, workerClock ? domains : onlyCodex ? codexDomains : new Set(), allSpans);
   if (codex.rows.length) {
     renderableRows.unshift(...codex.rows);
-    legendItems.push(`<span class="tl-legend-item">${viewerText('Codex · 启动器接收时间', 'Codex · launcher receipt time')}</span>`);
+    legendItems.push(`<span class="tl-legend-item">${viewerText('Agent · 启动器接收时间', 'Agent · launcher receipt time')}</span>`);
   }
 
   const controls = (tl.lifecycle_events || []).map(event => ({
@@ -1209,6 +1241,7 @@ function renderHarnessTimeline(el, tl, opts) {
     compactGaps: workerClock || onlyCodex,
     rightMetaHtml: workerClock ? '' : !runs.length && sessionGroups.size ? esc(recovered.spans.length + " 次工具调用") : covPill,
     allowUntimedRows: true,
+    toolGrid: separateToolGrid(nativeSpans,codex.ids,Math.max(400,el.clientWidth - TL_SESSION_W - 16)),
     bottomHtml: nativeActivityHtml(tl, !workerClock, codex.ids) + (workerClock ? '' : renderHarnessTimingSectionHtml(tl)),
     emptyHtml: `<div class="empty-state">${viewerText('暂无可绘制的 Run 时间线记录。', 'No run intervals to display.')}</div>`,
   });
@@ -1227,6 +1260,9 @@ function renderTimeline(opts) {
     return;
   }
   if (harnessTl) {
+    const evidence = harnessTl.native_activity;
+    if (evidence || harnessTl.session_evidence?.spans?.length)
+      return showTrajectory(el, evidence || {}, harnessTl);
     renderHarnessTimeline(el, harnessTl, opts);
     el.querySelector('.kb-activity')?.remove();
     const knowledge = harnessTl.knowledge_activity || [];
@@ -1237,7 +1273,9 @@ function renderTimeline(opts) {
         `<details><summary>${esc(event.at)} · ${esc(event.run)} · ${esc(event.kind === 'created' ? viewerText('创建 ', 'Created ') + event.card : event.card ? viewerText('读取 ', 'Read ') + event.card : viewerText('搜索 ', 'Searched ') + (event.query || viewerText('全部', 'all')))}</summary>
         ${event.card ? '' : esc((event.hits || []).join(', '))}
         ${event.card && event.kind !== 'created' && !event.citations.length ? viewerText('未声明采用', 'No declared use') : ''}
-        ${event.citations.map(c => `<div><button class="oh-chip-btn" data-jump-attempt="${esc(c.candidate)}">${esc(c.candidate)}</button> · ${esc(c.run)} · ${esc(c.hypothesis)} · ${esc(c.contribution)}
+        ${event.citations.map(c => `<div>${c.node
+          ? `<button class="oh-chip-btn" data-strategy-id="${esc(c.node)}">${esc(c.node)}</button>`
+          : `<button class="oh-chip-btn" data-jump-attempt="${esc(c.candidate)}">${esc(candidateVersionLabel(c.candidate, ohData(), c.run))}</button> · ${esc(c.run)}`} · ${esc(c.hypothesis)} · ${esc(c.contribution)}
         ${c.error ? esc(c.error) : Object.entries(c.cases || {}).map(([name, values]) => `<small>${esc(name)} · ${esc(values[1].toFixed(3))} ms · ${esc(values[2].toFixed(2))}×</small>`).join(' ')}
         </div>`).join('')}</details>`).join('');
       const bottom = el.querySelector('.tl-bottom');
@@ -1322,7 +1360,7 @@ function renderTimeline(opts) {
           : (w >= 34 ? (hasBreak ? '...' : fmtDur(sp.duration_s)) : '');
         const cls = `tl-bar ${sp.source === 'phase' ? 'source-phase' : ''} ${hasBreak ? 'has-break' : ''}`;
         return `<div class="${cls}" style="left:${x1.toFixed(2)}px;width:${w.toFixed(2)}px;background-color:${sp.color}" data-attempt-id="${esc(att.id)}" data-tl-head="${tipHead}" data-tl-body="${tipBody}">
-          <span class="tl-bar-text">${esc(inlineTxt)}</span>
+          <span class="tl-bar-text">${w>=32 ? esc(inlineTxt) : ''}</span>
         </div>`;
       }).join('');
 

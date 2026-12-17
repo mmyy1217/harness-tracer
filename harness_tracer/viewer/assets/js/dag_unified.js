@@ -3,7 +3,10 @@
 // The graph and the case matrix share these implementation edges. Reference-only
 // links never establish adoption. Explicit case origins may name a sibling branch.
 function candidateLineageEdges(oh) {
-  const edges = (DAG.edges || []).filter(e => e.type === 'code_from' || e.type === 'absorbed');
+  const aliases = oh?.baseline_view?.aliases || {};
+  const edges = (DAG.edges || []).filter(e => e.type === 'code_from' || e.type === 'absorbed')
+    .map(e => aliases[e.source] ? {...e,source:aliases[e.source]} : e)
+    .filter(e => e.source !== e.target);
   const parents = new Map();
   function index(e) {
     if (!parents.has(e.target)) parents.set(e.target, []);
@@ -41,7 +44,7 @@ function candidateLineageEdges(oh) {
 function buildUnifiedStrategyModel(oh) {
   const rawNodes = (oh && Array.isArray(oh.strategy_nodes)) ? oh.strategy_nodes : [];
   const allAttempts = DAG.attempts || [];
-  const visAttempts = visibleAttempts();
+  const visAttempts = visibleAttempts().filter(a => !oh?.baseline_view?.aliases?.[a.id]);
   const visById = new Map(visAttempts.map(a => [a.id, a]));
   const attRegIdx = new Map(allAttempts.map((a, i) => [a.id, i]));
 
@@ -63,10 +66,13 @@ function buildUnifiedStrategyModel(oh) {
 
   // Collision-free synthetic bucket for orphan/legacy candidates not listed in any strategy_node.
   const orphans = visAttempts.filter(a => !assignedCandIds.has(a.id));
-  if (orphans.length) {
+  const singleCards = Boolean(oh?.live_candidates);
+  for (const batch of singleCards ? orphans.map(a => [a]) : (orphans.length ? [orphans] : [])) {
     nodes.push({
-      id: '__oh_unassigned__',
+      id: singleCards ? '__oh_c_' + batch[0].id : '__oh_unassigned__',
       synthetic: true,
+      is_baseline: Boolean(oh?.baseline_view?.originals?.[batch[0].id]),
+      control: singleCards && controlRole(batch[0].id, oh),
       parent: null,
       status: 'open',
       is_current: false,
@@ -74,11 +80,11 @@ function buildUnifiedStrategyModel(oh) {
       scope: '',
       mechanism_id: null,
       plan: null,
-      candidate_ids: orphans.map(a => a.id),
+      candidate_ids: batch.map(a => a.id),
       standalone_run_ids: [],
       hot_ids: [],
       cooled_keys: [],
-      candidates: orphans,
+      candidates: batch,
     });
   }
 
@@ -106,7 +112,8 @@ function buildUnifiedStrategyModel(oh) {
   }
   const hasCmpGroups = cmpGroups.length > 0;
   const multiCmpGroups = cmpGroups.length > 1;
-  const protectedCands = new Set();
+  const rank = measurementHighlight(oh);
+  const protectedCands = new Set(rank?.ids);
   if (DAG.promoted_attempt_id) protectedCands.add(DAG.promoted_attempt_id);
   if (DAG.selected_attempt_id) protectedCands.add(DAG.selected_attempt_id);
   for (const w of groupWinnerCands) protectedCands.add(w);
@@ -205,11 +212,11 @@ function buildUnifiedStrategyModel(oh) {
     candOwnerNode,
     cmpGroups,
     hasCmpGroups,
-    compactNative: Boolean(oh?.tilelang_measurements?.rows?.length && !hasCmpGroups),
+    compactNative: singleCards || Boolean(oh?.tilelang_measurements?.rows?.length && !hasCmpGroups),
     multiCmpGroups,
     candGroupTags,
     candGroupEntries,
-    groupWinnerCands,
+    rank, groupWinnerCands,
     protectedCands,
     codeEdges,
     pivotEdges,
@@ -234,14 +241,10 @@ function computeUnifiedFocus(model) {
 
   // Build O(V+E) visible code_from adjacency once for focus walks.
   const visParentsByTarget = new Map();
-  const visChildrenBySource = new Map();
   for (const e of (model.codeEdges || [])) {
     const pArr = visParentsByTarget.get(e.target) || [];
     pArr.push(e);
     visParentsByTarget.set(e.target, pArr);
-    const cArr = visChildrenBySource.get(e.source) || [];
-    cArr.push(e);
-    visChildrenBySource.set(e.source, cArr);
   }
 
   function traceStratAncestors(seedSet, stratsOut, stratEdgesOut) {
@@ -261,195 +264,57 @@ function computeUnifiedFocus(model) {
     }
   }
 
-  // Priority 1: Selected Candidate `C*` (takes precedence over highlightBest — zero conflicting states).
+  // Start from a single C, all the Cs in the selected N, or the winner set.
+  // Only actual inheritance and adopted origins count. A pivot is not inheritance.
+  const seeds = new Set();
+  const owners = new Set();
+  let mode;
   if (selAtt && model.candOwnerNode.has(selAtt)) {
-    const cands = new Set([selAtt]);
-    const ancestorCands = new Set();
-    const childCands = new Set();
-    const upstreamEdges = new Set();
-    const downstreamEdges = new Set();
-    const codeEdges = new Set();
-
-    // All upstream code_from ancestors
-    const up = [selAtt];
-    const seenUp = new Set([selAtt]);
-    while (up.length) {
-      const cur = up.pop();
-      for (const e of (visParentsByTarget.get(cur) || [])) {
-        const k = `${e.type}:${e.source}->${e.target}`;
-        upstreamEdges.add(k);
-        codeEdges.add(k);
-        cands.add(e.source);
-        if (e.source !== selAtt) ancestorCands.add(e.source);
-        if (!seenUp.has(e.source)) {
-          seenUp.add(e.source);
-          up.push(e.source);
-        }
-      }
+    mode = 'attempt';
+    seeds.add(selAtt);
+  } else if (selStrat && model.nodeById.has(selStrat)) {
+    mode = 'strategy';
+    owners.add(selStrat);
+    for (const c of model.nodeById.get(selStrat).candidates || []) seeds.add(c.id);
+  } else if (state.highlightBest) {
+    mode = 'best';
+    if (model.rank) {
+      for (const id of model.rank.ids) seeds.add(id);
+    } else {
+      if (DAG.promoted_attempt_id) seeds.add(DAG.promoted_attempt_id);
+      if (DAG.selected_attempt_id) seeds.add(DAG.selected_attempt_id);
+      for (const w of model.groupWinnerCands) seeds.add(w);
+      if (!model.hasCmpGroups && DAG.best_attempt_id) seeds.add(DAG.best_attempt_id);
     }
+    if (!seeds.size) return null;
+  } else return null;
 
-    // Direct 1-hop downstream code_from children
-    for (const e of (visChildrenBySource.get(selAtt) || [])) {
-      const k = `${e.type}:${e.source}->${e.target}`;
-      downstreamEdges.add(k);
-      codeEdges.add(k);
-      cands.add(e.target);
-      if (e.target !== selAtt) childCands.add(e.target);
-    }
-
-    // Explicit pivoted_from edges directly touching selAtt
-    for (const e of (model.pivotEdges || [])) {
-      if (e.target === selAtt) {
-        const k = `pivoted_from:${e.source}->${e.target}`;
-        upstreamEdges.add(k);
-        codeEdges.add(k);
-        cands.add(e.source);
-        if (e.source !== selAtt) ancestorCands.add(e.source);
-      } else if (e.source === selAtt) {
-        const k = `pivoted_from:${e.source}->${e.target}`;
-        downstreamEdges.add(k);
-        codeEdges.add(k);
-        cands.add(e.target);
-        if (e.target !== selAtt) childCands.add(e.target);
-      }
-    }
-
-    // Keep owning strategy frames un-dimmed so highlighted candidates are never dimmed by parent opacity,
-    // and highlight the strategy ancestry of the selected candidate's owner.
-    const strats = new Set();
-    const stratEdges = new Set();
-    for (const cid of cands) {
-      const own = model.candOwnerNode.get(cid);
-      if (own) strats.add(own);
-    }
-    const selOwner = model.candOwnerNode.get(selAtt);
-    if (selOwner) traceStratAncestors(new Set([selOwner]), strats, stratEdges);
-
-    return {
-      mode: 'attempt',
-      primaryCand: selAtt,
-      primaryStrat: null,
-      cands,
-      ancestorCands,
-      childCands,
-      upstreamEdges,
-      downstreamEdges,
-      codeEdges,
-      strats,
-      stratEdges,
-    };
-  }
-
-  // Priority 2: Selected Strategy `N*`
-  if (selStrat && model.nodeById.has(selStrat)) {
-    const strats = new Set();
-    const stratEdges = new Set();
-    traceStratAncestors(new Set([selStrat]), strats, stratEdges);
-
-    const sn = model.nodeById.get(selStrat);
-    const localIds = new Set((sn.candidates || []).map(c => c.id));
-    const cands = new Set(localIds);
-    const upstreamEdges = new Set();
-    const downstreamEdges = new Set();
-    const codeEdges = new Set();
-
-    for (const e of (model.codeEdges || [])) {
-      const srcIn = localIds.has(e.source);
-      const dstIn = localIds.has(e.target);
-      if (srcIn || dstIn) {
-        const k = `${e.type}:${e.source}->${e.target}`;
-        codeEdges.add(k);
-        if (dstIn) upstreamEdges.add(k);
-        else downstreamEdges.add(k);
-        cands.add(e.source);
-        cands.add(e.target);
-        const o1 = model.candOwnerNode.get(e.source);
-        const o2 = model.candOwnerNode.get(e.target);
-        if (o1) strats.add(o1);
-        if (o2) strats.add(o2);
-      }
-    }
-    for (const e of (model.pivotEdges || [])) {
-      if (localIds.has(e.source) || localIds.has(e.target)) {
-        const k = `pivoted_from:${e.source}->${e.target}`;
-        codeEdges.add(k);
-        cands.add(e.source);
-        cands.add(e.target);
-        const o1 = model.candOwnerNode.get(e.source);
-        const o2 = model.candOwnerNode.get(e.target);
-        if (o1) strats.add(o1);
-        if (o2) strats.add(o2);
-      }
-    }
-
-    return {
-      mode: 'strategy',
-      primaryCand: null,
-      primaryStrat: selStrat,
-      cands,
-      ancestorCands: new Set(),
-      childCands: new Set(),
-      upstreamEdges,
-      downstreamEdges,
-      codeEdges,
-      strats,
-      stratEdges,
-    };
-  }
-
-  // Priority 3: Highlight Best Path (active only when no specific C* or N* is selected)
-  if (!state.highlightBest) return null;
-  const winCands = new Set();
-  if (DAG.promoted_attempt_id) winCands.add(DAG.promoted_attempt_id);
-  if (DAG.selected_attempt_id) winCands.add(DAG.selected_attempt_id);
-  for (const w of model.groupWinnerCands) winCands.add(w);
-  if (!model.hasCmpGroups && DAG.best_attempt_id) winCands.add(DAG.best_attempt_id);
-  if (!winCands.size) return null;
-
-  const cands = new Set(winCands);
-  const upstreamEdges = new Set();
-  const codeEdges = new Set();
-  const cStack = [...winCands];
-  const seenC = new Set(winCands);
-  while (cStack.length) {
-    const cur = cStack.pop();
-    for (const e of (visParentsByTarget.get(cur) || [])) {
-      const k = `${e.type}:${e.source}->${e.target}`;
-      upstreamEdges.add(k);
-      codeEdges.add(k);
-      cands.add(e.source);
-      if (!seenC.has(e.source)) {
-        seenC.add(e.source);
-        cStack.push(e.source);
-      }
-    }
-  }
-
-  const seedStrats = new Set();
-  for (const cid of cands) {
+  const cands = new Set(seeds), ancestorCands = new Set(), codeEdges = new Set();
+  const pending = [...seeds];
+  while (pending.length) {
+    const cid = pending.pop();
     const owner = model.candOwnerNode.get(cid);
-    if (owner) seedStrats.add(owner);
+    if (owner) owners.add(owner);
+    for (const e of visParentsByTarget.get(cid) || []) {
+      codeEdges.add(`${e.type}:${e.source}->${e.target}`);
+      if (cands.has(e.source)) continue;
+      ancestorCands.add(e.source);
+      cands.add(e.source);
+      pending.push(e.source);
+    }
   }
-  if (!seedStrats.size && oh && oh.project && oh.project.current_node) {
-    seedStrats.add(oh.project.current_node);
-  }
-  const strats = new Set();
-  const stratEdges = new Set();
-  traceStratAncestors(seedStrats, strats, stratEdges);
+  if (mode === 'best' && !owners.size && oh?.project?.current_node) owners.add(oh.project.current_node);
+  const strats = new Set(), stratEdges = new Set();
+  traceStratAncestors(owners, strats, stratEdges);
 
-  return {
-    mode: 'best',
-    primaryCand: null,
-    primaryStrat: null,
-    cands,
-    ancestorCands: new Set(),
-    childCands: new Set(),
-    upstreamEdges,
-    downstreamEdges: new Set(),
-    codeEdges,
-    strats,
-    stratEdges,
-  };
+  // Focus only changes emphasis. All other cards and routes remain interactive.
+  return {mode, primaryCand:mode==='attempt'?selAtt:null, primaryStrat:mode==='strategy'?selStrat:null,
+    cands, ancestorCands, codeEdges, upstreamEdges:codeEdges, strats, stratEdges};
+}
+
+function knowledgeInFocus(link, focus) {
+  if (!focus) return false;
+  return (link.strategy ? focus.strats : focus.cands).has(link.id);
 }
 
 function computeUnifiedHighlight(model) {
@@ -461,7 +326,7 @@ function renderCandidateSubCardHtml(att, model, hl) {
   const stats = att.stats || {};
   const vs = att.verification_summary || {};
   const cc = att.code_changes || {};
-  const isBest = model.hasCmpGroups
+  const isBest = model.rank ? model.rank.ids.has(att.id) : model.hasCmpGroups
     ? model.groupWinnerCands.has(att.id)
     : (att.id === DAG.best_attempt_id);
   const isPromoted = Boolean(DAG.promoted_attempt_id && att.id === DAG.promoted_attempt_id);
@@ -563,31 +428,35 @@ function renderCandidateSubCardHtml(att, model, hl) {
   const oh = ohData() || {};
   const candidate = (oh.candidates || {})[att.id] || {};
   const versionLabel = candidateVersionLabel(att.id, oh);
+  const original = oh.baseline_view?.originals?.[att.id];
+  const aa = original && controlSummary(controlResults(oh,original));
   const benchStatus = !candEntries.length && recordedBenchStatus(candidate);
   const batches = candidate.unaccepted_measurements || [];
   const latest = batches[batches.length - 1];
   const row = latest?.rows?.[0];
   const observation = row ? [row.case, row.variant, row.value, row.unit].join(' ') : latest?.run_id;
-  const summary = candidate.display_caption || candidate.description || candidate.mechanism_id || '';
+  const idea = oh.live_candidates && !candidate.search_node_id &&
+    candidate.bench_results?.find(r => candidateDecision(candidate,r))?.decision.hypothesis;
+  const summary = idea || (candidate.strategy_conflict ? '' : candidate.display_caption || candidate.description || candidate.mechanism_id || '');
   const showSummary = summary && (!model.compactNative ||
     (candidate.description && !['冻结基线', '实测源码'].includes(summary)));
   const delivered = (oh.deliveries || []).some(d => d.candidate_id === att.id);
   const isAncestor = Boolean(hl && hl.ancestorCands && hl.ancestorCands.has(att.id));
-  const isChild = Boolean(hl && hl.childCands && hl.childCands.has(att.id));
   const subCls = [
     'cand-subcard',
     isSel ? 'selected' : '',
     !isSel && isAncestor ? 'focus-ancestor' : '',
-    !isSel && !isAncestor && isChild ? 'focus-child' : '',
     isPromoted ? 'promoted-cand' : (isBest ? 'best-cand' : ''),
     isDim ? 'dimmed' : '',
   ].filter(Boolean).join(' ');
 
   return `<div class="${subCls}" data-attempt-id="${esc(att.id)}">
     <div class="cand-sub-head">
-      <span class="cand-sub-id" title="${esc(att.id)}">${isBest ? '★ ' : ''}${esc(versionLabel)} ${gTags}${promTag}${selTag}${delivered ? ' · 已交付' : ''}${diagTag}${blkTag}</span>
-      <span class="status-badge ${stBadgeCls}">${accuracyPassed && st === 'regressed' ? '精度通过 · ' : ''}${esc(benchStatus || stBadgeTxt)}</span>
+      <span class="cand-sub-id" title="${esc(isBest && model.rank ? model.rank.title : att.id)}">${isBest ? '★ ' : ''}${esc(versionLabel)} ${gTags}${promTag}${selTag}${delivered ? ' · 已交付' : ''}${diagTag}${blkTag}</span>
+      <span class="status-badge ${stBadgeCls} ${resultTone(benchStatus || stBadgeTxt)}">${accuracyPassed && st === 'regressed' ? '精度通过 · ' : ''}${esc(benchStatus || stBadgeTxt)}</span>
     </div>
+    ${original ? `<div class="original-note">${viewerText('优化起点 · 冻结基线','Starting point · Frozen baseline')}${aa ? '<br>'+esc(aa) : ''}</div>` : ''}
+    ${candidateConflict(candidate)}
     ${showSummary ? `<div class="cand-summary" title="${esc(summary)}">${esc(summary.split('\n')[0])}</div>` : ''}
     ${metrics || !benchStatus ? `<div class="cand-sub-metrics">${metrics || emptyMetricTxt}</div>` : ''}
     ${st === "missing_run" ? `<div class="item-meta">${esc(candidate.producer_run)} 未登记</div>` : ""}
@@ -667,7 +536,19 @@ function computeIntraTrackPlan(sn, model) {
   return { trackCount: trackIntervals.length, edgeTrack, sourceGroups: groups };
 }
 
-function layoutNativeStrategyCards(nodes, model, strategyEdges, cardWidth) {
+function layoutNativeStrategyCards(nodes, model, strategyEdges, cardWidth, width) {
+  // A legacy history without edges is an ordered set of versions. Wrap the
+  // cards without implying a parent-child relationship between grid rows.
+  if (!strategyEdges.length && !model.codeEdges.length && nodes.every(n=>n.synthetic)) {
+    const xLeft={},depth={},step=cardWidth+22;
+    const columns=Math.max(1,Math.min(5,Math.floor(((width || 1040)-32)/step)));
+    const order=node=>node.control==='baseline'?0:ohData()?.candidates?.[node.candidate_ids[0]]?.version_number ?? Infinity;
+    [...nodes].sort((a,b)=>order(a)-order(b)).forEach((node,i)=>{
+      depth[node.id]=Math.floor(i/columns);
+      xLeft[node.id]=(i%columns)*step;
+    });
+    return {xLeft,depth,side:new Set()};
+  }
   const parents = new Map(nodes.map(node => [node.id, new Set()]));
   const edges = strategyEdges.slice();
   for (const edge of strategyEdges) parents.get(edge.target).add(edge.source);
@@ -699,7 +580,12 @@ function layoutNativeStrategyCards(nodes, model, strategyEdges, cardWidth) {
   const linked = new Set(edges.flatMap(edge => [edge.source, edge.target]));
   const controls = nodes.filter(node => node.is_baseline && !linked.has(node.id));
   const controlIds = new Set(controls.map(node => node.id));
-  const exploration = nodes.filter(node => !controlIds.has(node.id));
+  // Unlinked comparisons share one column. A control used as a code parent
+  // stays in the graph so that its actual lineage still determines its rank.
+  const order = ['baseline', 'aa', 'torch-reference'];
+  const side = nodes.filter(n => n.control && !controlIds.has(n.id) && !linked.has(n.id))
+    .sort((a,b) => order.indexOf(a.control) - order.indexOf(b.control));
+  const exploration = nodes.filter(node => !controlIds.has(node.id) && !side.includes(node));
   const layout = computeTreeX(exploration, edges, cardWidth);
   if (controls.length) {
     const rootX = exploration.filter(node => layout.depth[node.id] === 0).map(node => layout.xLeft[node.id]);
@@ -710,7 +596,71 @@ function layoutNativeStrategyCards(nodes, model, strategyEdges, cardWidth) {
       layout.xLeft[node.id] = x;
     });
   }
+  layout.side = new Set(side.map(n => n.id));
+  const right = Math.max(0, ...Object.values(layout.xLeft).map(x => x + cardWidth + 52));
+  side.forEach(n => {
+    layout.depth[n.id] = 0;
+    layout.xLeft[n.id] = right;
+  });
   return layout;
+}
+
+function renderDiagnostics(oh, viewport) {
+  const rows = oh.tilelang_measurements?.rows || [];
+  const items = rows.filter(r => r.experiment_role === 'diagnostic');
+  let panel = viewport.querySelector('.experiment-diagnostics');
+  if (!items.length) { panel?.remove(); return; }
+  if (!panel) {
+    panel = document.createElement('details');
+    panel.className = 'experiment-diagnostics';
+    for (const name of ['pointerdown','mousedown','click','wheel','dblclick'])
+      panel.addEventListener(name, e => e.stopPropagation());
+    viewport.append(panel);
+  }
+  const open = new Set(Array.from(panel.querySelectorAll('details[open]'), d => d.dataset.id));
+  const title = document.createElement('summary');
+  title.textContent = viewerText('诊断','Diagnostics') + ' · ' + items.length;
+  panel.replaceChildren(title);
+  for (const r of items) {
+    const item = document.createElement('details');
+    item.dataset.id = r.evaluation_id;
+    const heading = document.createElement('summary');
+    const links = rows.filter(x => x.prior_diagnostic_ids?.includes(r.evaluation_id))
+      .map(x => oh.candidates?.[x.candidate_id]?.version_number).filter(Boolean);
+    heading.textContent = [r.diagnostic, ...Array.from(new Set(links), n => 'C'+n)].join(' · ');
+    item.append(heading);
+    item.ontoggle = () => {
+      if (!item.open || item.childElementCount > 1) return;
+      const table = document.createElement('table');
+      table.className = 'report-fields';
+      const header = table.createTHead().insertRow();
+      for (const label of ['Shape',viewerText('状态','Status'),viewerText('原始耗时 (ms)','Samples (ms)')])
+        header.insertCell().textContent = label;
+      const body = table.createTBody();
+      const labels = measurementStatusLabels();
+      for (const [name,state] of Object.entries(r.case_status || {})) {
+        const row = body.insertRow();
+        row.insertCell().textContent = name;
+        row.insertCell().textContent = labels[state] || state;
+        row.insertCell().textContent = r.cases?.[name]?.candidate_ms?.join(', ') || '—';
+      }
+      item.append(table);
+      function section(label, value) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = label;
+        const pre = document.createElement('pre');
+        pre.textContent = value;
+        details.append(summary, pre);
+        item.append(details);
+      }
+      section(viewerText('评测记录','Evaluation'), [r.run, r.evaluation_id, r.error,
+        JSON.stringify(r.cases, null, 2)].filter(Boolean).join('\n'));
+      for (const [name, source] of Object.entries(r.diagnostic_sources || {})) section(name, source);
+    };
+    item.open = open.has(r.evaluation_id);
+    panel.append(item);
+  }
 }
 
 function renderUnifiedHarnessDag() {
@@ -723,8 +673,8 @@ function renderUnifiedHarnessDag() {
 
   const model = buildUnifiedStrategyModel(oh);
   const { compactNative } = model;
-  const cardWidth = compactNative ? 300 : COMPOUND_W;
-  const layerGap = compactNative ? 20 : TREE_V_GAP;
+  let cardWidth = compactNative ? 258 : COMPOUND_W;
+  const layerGap = compactNative ? 36 : TREE_V_GAP;
   const toggle = document.getElementById('fold-leaves');
   if (toggle) {
     toggle.hidden = true;
@@ -732,8 +682,9 @@ function renderUnifiedHarnessDag() {
 
   const visibleNodes = model.nodes;
   const viewport = document.getElementById('dag-viewport');
+  renderDiagnostics(oh, viewport);
   const empty = document.getElementById('harness-empty');
-  empty.hidden = visibleNodes.length > 0;
+  empty.hidden = visibleNodes.length > 0 || !!viewport.querySelector('.experiment-diagnostics');
   viewport.classList.toggle('without-nodes', !visibleNodes.length);
   if (!visibleNodes.length) {
     const health = DAG.preview_health || {};
@@ -756,7 +707,7 @@ function renderUnifiedHarnessDag() {
         kind: 'code',
         type: 'strategy_child',
         color: '#14b8a6',
-        label: sn.parent_reasons?.[parent] ? '由候选关系推导' : sn.mechanism_id || '',
+        label: sn.mode === 'registered' ? 'plan --from' : sn.parent_reasons?.[parent] ? '由候选关系推导' : sn.mechanism_id || '',
         reason: sn.parent_reasons?.[parent] || sn.hypothesis || '',
       });
     }
@@ -764,8 +715,16 @@ function renderUnifiedHarnessDag() {
 
   const hl = computeUnifiedHighlight(model);
   const treeInfo = compactNative
-    ? layoutNativeStrategyCards(visibleNodes, model, stratEdges, cardWidth)
+    ? layoutNativeStrategyCards(visibleNodes, model, stratEdges, cardWidth, viewport.clientWidth)
     : computeTreeX(visibleNodes, stratEdges, cardWidth);
+  // Give a single chain more width for its explanations without widening branches.
+  const mainNodes = visibleNodes.filter(n => !treeInfo.side?.has(n.id));
+  if (compactNative && mainNodes.length &&
+      new Set(mainNodes.map(n => treeInfo.depth[n.id])).size === mainNodes.length) {
+    cardWidth = Math.max(258, Math.min(420, Math.floor((viewport.clientWidth - 200) / 2)));
+    for (const n of mainNodes) treeInfo.xLeft[n.id] = 0;
+    for (const id of treeInfo.side) treeInfo.xLeft[id] = cardWidth + 52;
+  }
   const byLayer = {};
   for (const sn of visibleNodes) {
     const lk = Number(treeInfo.depth[sn.id] || 0);
@@ -774,7 +733,9 @@ function renderUnifiedHarnessDag() {
   }
   const layerKeys = Object.keys(byLayer).map(Number).sort((a, b) => a - b);
   for (const lk of layerKeys) {
-    byLayer[lk].sort((a, b) => (treeInfo.xLeft[a.id] || 0) - (treeInfo.xLeft[b.id] || 0));
+    const sideOrder = [...(treeInfo.side || [])];
+    byLayer[lk].sort((a, b) => (treeInfo.xLeft[a.id] || 0) - (treeInfo.xLeft[b.id] || 0)
+      || sideOrder.indexOf(a.id) - sideOrder.indexOf(b.id));
   }
 
   const kn = oh.knowledge || {};
@@ -799,11 +760,18 @@ function renderUnifiedHarnessDag() {
   nodesLayer.innerHTML = layerKeys.flatMap(lk => byLayer[lk]).map(sn => {
     const x = treeInfo.xLeft[sn.id] || 0;
     const y = (treeInfo.depth[sn.id] || 0) * (NODE_H + layerGap);
-    pos[sn.id] = { x, y, w: cardWidth, h: NODE_H };
+    const width = treeInfo.side?.has(sn.id) ? 220 : cardWidth;
+    pos[sn.id] = { x, y, w: width, h: NODE_H };
 
     const isSelStrat = !sn.synthetic && isSelected('strategy', sn.id);
     const isDimStrat = Boolean(hl && !hl.strats.has(sn.id));
-    const hasWarn = !sn.synthetic && (
+    const launches = sn.launch_failures || [];
+    const possible = launches.filter(f => f.inferred_launch_error).length;
+    const launchLabel = [
+      possible && viewerText('疑似启动失败','Possible launch failure')+' × '+possible,
+      launches.length > possible && viewerText('启动失败','Launch failed')+' × '+(launches.length-possible),
+    ].filter(Boolean).join(' · ');
+    const hasWarn = !sn.synthetic && (launchLabel ||
       (sn.hot_ids || []).some(hid => hotById[hid] && hotById[hid].drift_status && hotById[hid].drift_status !== 'ok')
       || (sn.cooled_keys || []).some(ck => cooledByKey[ck] && (cooledByKey[ck].successor || cooledByKey[ck].drift_status !== 'ok' || ['needs_revalidation', 'superseded'].includes(cooledByKey[ck].status)))
       || Boolean(sn.plan && sn.plan.drift_status && sn.plan.drift_status !== 'ok')
@@ -834,7 +802,7 @@ function renderUnifiedHarnessDag() {
     } else if (isManualFold) {
       const keepIdx = new Set([0, cands.length - 1]);
       cands.forEach((c, idx) => {
-        if (model.protectedCands.has(c.id)) keepIdx.add(idx);
+        if (model.protectedCands.has(c.id) || hl?.cands.has(c.id)) keepIdx.add(idx);
       });
       const hiddenCands = [];
       const chunks = [];
@@ -881,27 +849,30 @@ function renderUnifiedHarnessDag() {
 
     const stratAttr = sn.synthetic ? '' : `data-strategy-id="${esc(sn.id)}"`;
     const idLabel = sn.synthetic ? viewerText('未归属候选', 'Ungrouped candidates') : sn.id;
+    const number = strategyNumber(sn,oh);
+    const badge = number && !sn.is_baseline ? `<span class="strategy-number" title="${esc(idLabel)}">${esc(number)}</span>` : '';
     const copy = strategyText(sn);
     const title = sn.synthetic ? idLabel : copy.title;
     const showIdea = !sn.synthetic && (!sn.is_baseline || Boolean(copy.summary));
     const idea = showIdea ? copy.summary || viewerText('未记录优化思路', 'Optimization idea unavailable') : '';
     const benefit = showIdea && copy.benefit ? viewerText(`预期收益 · ${copy.benefit}`, `Expected benefit · ${copy.benefit}`) : '';
     const heading = showIdea
-      ? `<button type="button" class="strategy-title-button" title="${esc(title)} · ${esc(idLabel)}">${esc(title)}</button>`
+      ? `<span class="strategy-title" title="${esc(title)} · ${esc(idLabel)}">${esc(title)}</span>`
       : esc(title);
     const statusHtml = `<span class="status-badge ${statusClass(sn.status || 'open')}">${esc(harnessCandidateStatus(sn.status || 'open'))}</span>`;
     const header = compactNative
       ? ((sn.is_baseline && !showIdea) || (sn.synthetic && cands.length === 1) ? '' :
-        `<div class="node-title">${heading} ${curTag}${warnTag}${sn.status && sn.status !== 'open' ? statusHtml : ''}</div>`)
+        `<div class="node-title">${badge}${heading} ${curTag}${warnTag}${sn.status && sn.status !== 'open' ? statusHtml : ''}</div>`)
       : `<div class="node-head">
-        <span class="node-id" style="color:var(--day-teal, #5eead4)">${esc(idLabel)} ${esc(sn.optimization_category || '')} ${curTag}${warnTag}</span>
+        <span class="node-id" title="${esc(idLabel)}" style="color:var(--day-teal, #5eead4)">${esc(number || idLabel)} ${esc(sn.optimization_category || '')} ${curTag}${warnTag}</span>
         ${statusHtml}
       </div>
       <div class="node-title">${heading}</div>`;
     const gutterStyle = gutterPad > 0 ? ` style="padding-left:${gutterPad}px"` : '';
-    return `<div class="${cardCls}" style="left:${x}px;top:${y}px" ${stratAttr} data-compound-id="${esc(sn.id)}">
+    return `<div class="${cardCls}" style="left:${x}px;top:${y}px;width:${width}px" ${stratAttr} data-compound-id="${esc(sn.id)}">
       ${header}
-      ${showIdea ? `<p class="strategy-explanation" title="${esc(idea)}">${esc(idea)}</p>` : ''}
+      ${launchLabel ? `<div class="strategy-explanation" style="color:var(--day-amber,#fcd34d)">${esc(launchLabel)}</div>` : ''}
+      ${showIdea && idea !== title ? `<p class="strategy-explanation" title="${esc(idea)}">${esc(idea)}</p>` : ''}
       ${benefit ? `<p class="strategy-benefit" title="${esc(benefit)}">${esc(benefit)}</p>` : ''}
       ${mechTag ? `<div class="metric-row" style="margin-bottom:5px">${mechTag}</div>` : ''}
       ${sn.scope ? `<div class="compound-scope" title="${esc(sn.scope)}">范围: ${esc(sn.scope)}</div>` : ''}
@@ -922,14 +893,20 @@ function renderUnifiedHarnessDag() {
     }
   });
 
-  let cursorY = 0;
+  // Leave the upper-right fit/highlight toolbar clear of the first control.
+  let cursorY = 0, sideY = mainNodes.length ? 36 : 0;
   const layerBands = [];
   for (const lk of layerKeys) {
     let rowMaxH = compactNative ? 0 : NODE_H;
     for (const sn of byLayer[lk]) {
       const p = pos[sn.id];
-      p.y = cursorY;
-      if (cardsById[sn.id]) cardsById[sn.id].style.top = cursorY + 'px';
+      const aside = treeInfo.side?.has(sn.id);
+      p.y = aside ? sideY : cursorY;
+      if (cardsById[sn.id]) cardsById[sn.id].style.top = p.y + 'px';
+      if (aside) {
+        sideY += p.h + 10;
+        continue;
+      }
       rowMaxH = Math.max(rowMaxH, p.h);
     }
     layerBands.push({ lk, top: cursorY, bottom: cursorY + rowMaxH });
@@ -965,6 +942,12 @@ function renderUnifiedHarnessDag() {
     layerBands,
   };
   renderUnifiedSvgEdges();
+  if (treeInfo.side?.size) {
+    const main = Object.entries(state.nodePos).filter(([id]) => !treeInfo.side.has(id)).map(([,p]) => p);
+    if (main.length && state.bounds) {
+      state.bounds.mainCenter = (Math.min(...main.map(p => p.x)) + Math.max(...main.map(p => p.x+p.w))) / 2;
+    }
+  }
   applyTransform();
 }
 
@@ -974,23 +957,6 @@ function estimatePillWidth(text) {
     est += ch.charCodeAt(0) > 127 ? 11 : 6.4;
   }
   return Math.min(184, Math.max(76, Math.round(est)));
-}
-
-function nativeVerticalRoute(source, target, cards, offset) {
-  const startY = source.y + source.h;
-  const endY = target.y;
-  if (endY <= startY) return null;
-  const startX = source.x + source.w / 2 + offset;
-  const endX = target.x + target.w / 2 + offset;
-  const midY = (startY + endY) / 2;
-  const pts = startX === endX ? [[startX, startY], [endX, endY]] :
-    [[startX, startY], [startX, midY], [endX, midY], [endX, endY]];
-  for (let i = 1; i < pts.length; i++) {
-    const [a, b] = [pts[i - 1], pts[i]];
-    if (cards.some(card => Math.max(a[0], b[0]) > card.x1 && Math.min(a[0], b[0]) < card.x2
-        && Math.max(a[1], b[1]) > card.y1 && Math.min(a[1], b[1]) < card.y2)) return null;
-  }
-  return pts;
 }
 
 function renderUnifiedSvgEdges() {
@@ -1014,30 +980,16 @@ function renderUnifiedSvgEdges() {
   // - `#edges-layer` (z-index: 1, BEHIND cards): teal N* -> N* strategy tree branches.
   // - `#cand-edges-layer` (z-index: 5, IN FRONT of cards): C* -> C* code_from & pivoted_from PCB orthogonal traces
   //   with source dots and target arrowheads directly attached to candidate sub-card borders.
-  const stratDefs = `<defs>
-    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#14b8a6"/>
-    </marker>
-  </defs>`;
+  const stratDefs = `<defs>${edgeMarker('arr-teal', '#14b8a6')}</defs>`;
   const candDefs = `<defs>
-    <marker id="arr-absorbed" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--day-green, #34d399)"/></marker>
-    <marker id="arr-code" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
-      <path d="M 0 1.0 L 9.2 5 L 0 9.0 z" fill="#3b82f6"/>
-    </marker>
-    <marker id="arr-code-soft" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-      <path d="M 0 1.2 L 9.0 5 L 0 8.8 z" fill="var(--day-blue, #60a5fa)"/>
-    </marker>
-    <marker id="arr-code-active" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="8.5" markerHeight="8.5" orient="auto">
-      <path d="M 0 1.0 L 9.2 5 L 0 9.0 z" fill="var(--day-blue, #60a5fa)"/>
-    </marker>
-    <marker id="arr-code-child" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="7.8" markerHeight="7.8" orient="auto">
-      <path d="M 0 1.0 L 9.2 5 L 0 9.0 z" fill="#38bdf8"/>
-    </marker>
-    <marker id="arr-pivot" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto">
-      <path d="M 0 1.0 L 9.2 5 L 0 9.0 z" fill="#ef4444"/>
-    </marker>
+    ${edgeMarker('arr-absorbed', 'var(--day-green, #34d399)')}
+    ${edgeMarker('arr-code', 'var(--code-lineage)')}
+    ${edgeMarker('arr-pivot', '#ef4444')}
   </defs>`;
 
+  const cards = Object.entries(pos).map(([id, p]) => ({
+    id, x1: p.x, y1: p.y, x2: p.x + p.w, y2: p.y + p.h,
+  }));
   // Pre-seed vertical/horizontal segment registries with teal strategy edges so blue PCB traces never overlap them.
   const vTracks = [];
   const hTracks = [];
@@ -1046,16 +998,30 @@ function renderUnifiedSvgEdges() {
   for (const e of stratEdges) {
     const p1 = pos[e.source], p2 = pos[e.target];
     if (!p1 || !p2) continue;
+    const stratKey = `strat:${e.source}->${e.target}`;
     const x1 = p1.x + p1.w / 2;
     const y1 = p1.y + p1.h;
     const x2 = p2.x + p2.w / 2;
     const y2 = p2.y;
     const busY = y1 + Math.min(TREE_V_GAP * 0.42, (y2 - y1) * 0.42);
-    const d = roundedOrthogonalPath([[x1, y1], [x1, busY], [x2, busY], [x2, y2]], 9);
-    const stratKey = `strat:${e.source}->${e.target}`;
+    let points = [[x1, y1], [x1, busY], [x2, busY], [x2, y2]];
+    // A cross-generation parent can skip a whole row. Use a free side channel.
+    if (y2 > busY && !vClear(x2, busY, y2 - 1, 0, 0)) {
+      const exitY = y1 + 9, enterY = y2 - 9;
+      const channels = cards.flatMap(c => [c.x2 + 14, c.x1 - 14])
+        .sort((a,b) => Math.abs(a-x2) - Math.abs(b-x2));
+      const side = channels.find(x => vClear(x, exitY, enterY, 5, 2) && vFree(x, exitY, enterY, 6)
+        && hClear(exitY, x1, x, null, 2) && hClear(enterY, x, x2, null, 2));
+      if (side !== undefined) {
+        const delta = side > x2 ? 22 : -22;
+        points = [[x1 + delta,y1], [x1 + delta,exitY], [side,exitY],
+                  [side,enterY], [x2 + delta,enterY], [x2 + delta,y2]];
+      }
+    }
+    const d = roundedOrthogonalPath(points, 9);
     const inStratFocus = Boolean(hl && (hl.stratEdges ? hl.stratEdges.has(stratKey) : (hl.strats.has(e.source) && hl.strats.has(e.target))));
     const dimmed = Boolean(hl && !inStratFocus);
-    const stratSw = dimmed ? 1.5 : (hl && hl.mode === 'strategy' && inStratFocus ? 2.5 : 2.0);
+    const stratSw = dimmed ? 1 : (inStratFocus ? 1.5 : 1.2);
     const stratOp = dimmed ? 0.14 : (hl && inStratFocus ? 0.94 : 0.84);
     const tipHead = esc(`${e.source} → ${e.target} · 策略分支${e.label ? ' (' + e.label + ')' : ''}`);
     const tipBody = esc(e.reason || '');
@@ -1063,17 +1029,14 @@ function renderUnifiedSvgEdges() {
       <path class="edge-hit" d="${d}" fill="none" stroke="transparent" stroke-width="14" data-tip-head="${tipHead}" data-tip-body="${tipBody}"></path>
       <path class="edge-line" d="${d}" stroke="#14b8a6" stroke-width="${stratSw}" fill="none" marker-end="url(#arr-teal)"/>
     </g>`;
-    vTracks.push({ x: x1, yLo: Math.min(y1, busY), yHi: Math.max(y1, busY), kind: 'teal' });
-    vTracks.push({ x: x2, yLo: Math.min(busY, y2), yHi: Math.max(busY, y2), kind: 'teal' });
-    if (Math.abs(x2 - x1) > 1) {
-      hTracks.push({ y: busY, xLo: Math.min(x1, x2), xHi: Math.max(x1, x2), kind: 'teal' });
+    for (let i = 1; i < points.length; i++) {
+      const [[a,b],[c,d]] = [points[i-1],points[i]];
+      if (a === c) vTracks.push({x:a, yLo:Math.min(b,d), yHi:Math.max(b,d), kind:'teal'});
+      else hTracks.push({y:b, xLo:Math.min(a,c), xHi:Math.max(a,c), kind:'teal'});
     }
   }
 
   // Geometry helpers for collision-free PCB orthogonal routing
-  const cards = Object.entries(pos).map(([id, p]) => ({
-    id, x1: p.x, y1: p.y, x2: p.x + p.w, y2: p.y + p.h,
-  }));
   const hGaps = [];
   const bands = Array.isArray(layerBands) ? layerBands : [];
   for (let i = 0; i < bands.length - 1; i++) {
@@ -1330,11 +1293,14 @@ function renderUnifiedSvgEdges() {
       if (enterSide === 'left' && vx > dstBorder - 12) return false;
 
       if (!vClear(vx, y1, y2, 12, 6)) return false;
-      if (!vFree(vx, y1, y2, 13)) return false;
+      // A facing pair needs no vertical track when both ports are level.
+      // Keep the midpoint for port spreading if another edge moves one end.
+      const facing = exitSide !== enterSide && Math.abs(y1-y2)<0.5;
+      if (!facing && !vFree(vx, y1, y2, 13)) return false;
       if (!hClear(y1, srcBorder, vx, ignSrc, 8, 4)) return false;
       if (!hClear(y2, dstBorder, vx, ignDst, 8, 4)) return false;
-      if (!hFree(y1, srcBorder, vx, 10)) return false;
-      if (!hFree(y2, dstBorder, vx, 10)) return false;
+      if (!facing && !hFree(y1, srcBorder, vx, 10)) return false;
+      if (!facing && !hFree(y2, dstBorder, vx, 10)) return false;
 
       const pts = [[sx, y1], [vx, y1], [vx, y2], [ex, y2]];
       pushCandidate(
@@ -1452,7 +1418,7 @@ function renderUnifiedSvgEdges() {
     for (const ot of outerTries) {
       for (let k = 0; k < 24; k++) {
         const vx = ot.base + ot.dir * k * 16;
-        if (!vFree(vx, y1, y2, 14)) continue;
+        if (!vClear(vx, y1, y2, 6, 4) || !vFree(vx, y1, y2, 14)) continue;
         const sx = ot.side === 'right' ? r1.x + r1.w : r1.x;
         const ex = ot.side === 'right' ? r2.x + r2.w : r2.x;
         const srcBorder = ot.side === 'right' ? p1.x + p1.w : p1.x;
@@ -1475,37 +1441,74 @@ function renderUnifiedSvgEdges() {
     }
 
     if (!candidates.length) {
-      // Keep the last-resort track local even on crowded graphs.
-      const vx = localLeft - 32;
-      const pts = [[r1.x, y1], [vx, y1], [vx, y2], [r2.x, y2]];
-      pushCandidate('left', 'left', pts, [{ x: vx, yLo: Math.min(y1, y2), yHi: Math.max(y1, y2) }], [], 200);
+      // Dense fan-out: use separate narrow tracks before sharing a channel.
+      // Same-row siblings may need a bypass above or below an intervening card.
+      const channels = hGaps.map(g=>g.mid);
+      if (bands.length) channels.push(bands[0].top-16, bands[bands.length-1].bottom+16);
+      else channels.push(Math.min(p1.y,p2.y)-16, Math.max(p1.y+p1.h,p2.y+p2.h)+16);
+      function ports(p,r,cy,owner,y) {
+        const found = [];
+        for (const side of ['left','right']) {
+          const left = side === 'left';
+          const border = left ? p.x : p.x+p.w;
+          for (const offset of [9,16,23,30]) {
+            const x = border + (left ? -offset : offset);
+            if (!hClear(cy,border,x,owner,4,3) || !vClear(x,cy,y,4,3)) continue;
+            const busy = !vFree(x,cy,y,4);
+            found.push({side,x,busy,start:[left?r.x:r.x+r.w,cy]});
+            if (!busy) break;
+          }
+        }
+        return found;
+      }
+      const starts=[], ends=[];
+      let foundFree = false;
+      const detour = y => Math.abs(y-y1)+Math.abs(y-y2);
+      channels.sort((a,b)=>detour(a)-detour(b));
+      for (const mid of channels) {
+        for (const y of [mid,mid-5,mid+5,mid-10,mid+10]) {
+          const from = ports(p1,r1,y1,ignSrc,y);
+          const to = ports(p2,r2,y2,ignDst,y);
+          if (y===mid) {
+            starts.push(...from.map(a=>({...a,y})));
+            ends.push(...to.map(b=>({...b,y})));
+          }
+          for (const a of from) for (const b of to) {
+            if (Math.abs(a.x-b.x)<6 || !hClear(y,a.x,b.x,null,4,3)) continue;
+            const busy = a.busy || b.busy || !hFree(y,a.x,b.x,4);
+            if (!busy) foundFree = true;
+            pushCandidate(a.side,b.side,[a.start,[a.x,y1],[a.x,y],[b.x,y],[b.x,y2],b.start],
+              [{x:a.x,yLo:Math.min(y1,y),yHi:Math.max(y1,y)},{x:b.x,yLo:Math.min(y2,y),yHi:Math.max(y2,y)}],
+              [{y,xLo:Math.min(a.x,b.x),xHi:Math.max(a.x,b.x)}], busy ? 800 : 0);
+          }
+        }
+        if (foundFree) break;
+      }
+      // Staggered rows can block both endpoint columns. Join two clear
+      // horizontal channels outside the graph, never through a card.
+      if (!candidates.length) {
+        const outside = [Math.min(...cards.map(c=>c.x1))-44,Math.max(...cards.map(c=>c.x2))+44];
+        for (const a of starts) for (const b of ends) for (const x of outside) {
+          if (a.y===b.y || !hClear(a.y,a.x,x,null,3,3) || !hClear(b.y,b.x,x,null,3,3)) continue;
+          pushCandidate(a.side,b.side,[a.start,[a.x,y1],[a.x,a.y],[x,a.y],[x,b.y],[b.x,b.y],[b.x,y2],b.start],
+            [{x,yLo:Math.min(a.y,b.y),yHi:Math.max(a.y,b.y)}],
+            [{y:a.y,xLo:Math.min(a.x,x),xHi:Math.max(a.x,x)},{y:b.y,xLo:Math.min(b.x,x),xHi:Math.max(b.x,x)}],0);
+        }
+      }
     }
 
     candidates.sort((a, b) => a.cost - b.cost);
     const chosen = candidates[0];
+    if (!chosen) return null;
     for (const seg of chosen.segsV) vTracks.push({ ...seg, kind: 'cand' });
     for (const seg of chosen.segsH) hTracks.push({ ...seg, kind: 'cand' });
     return { ...item, ...chosen };
   }
 
   for (const item of crossEdges) {
-    if (model.compactNative && item.edge.type === 'code_from'
-        && model.nodeById.get(item.srcA.owner)?.candidates.length === 1
-        && model.nodeById.get(item.dstA.owner)?.candidates.length === 1) {
-      const source = pos[item.srcA.owner], target = pos[item.dstA.owner];
-      const parallel = stratEdges.some(edge => edge.source === item.srcA.owner && edge.target === item.dstA.owner);
-      const pts = nativeVerticalRoute(source, target, cards, parallel ? 22 : 0);
-      if (pts) {
-        routedItems.push({ ...item, pts, vertical: true });
-        for (let i = 1; i < pts.length; i++) {
-          const [[x1, y1], [x2, y2]] = [pts[i-1], pts[i]];
-          if (x1 === x2) vTracks.push({ x: x1, yLo: y1, yHi: y2, kind: 'cand' });
-          else hTracks.push({ y: y1, xLo: Math.min(x1, x2), xHi: Math.max(x1, x2), kind: 'cand' });
-        }
-        continue;
-      }
-    }
-    routedItems.push(evaluateCrossRoute(item));
+    const route = evaluateCrossRoute(item);
+    if (route) routedItems.push(route);
+    else console.warn('No clear path for candidate edge',item.edgeKey);
   }
 
   // 3) Spread ports along each rendered anchor's left/right borders (grouping by fold anchor when folded)
@@ -1526,7 +1529,6 @@ function renderUnifiedSvgEdges() {
   }
 
   routedItems.forEach((it, idx) => {
-    if (it.vertical) return;
     const srcKey = it.sharedOutKey || `out:${idx}`;
     const dstKey = `in:${idx}`;
     const pts = it.pts;
@@ -1558,14 +1560,19 @@ function renderUnifiedSvgEdges() {
   // 4) Emit foreground candidate SVG paths, source anchor dots, and collision-free pill labels.
   // Styling is strictly driven by the single unified focus `hl` (Zero conflict between selection and highlightBest).
   let candSvgHtml = candDefs;
+  // Keep foreground routes clickable but never paint over a candidate's text.
+  if (model.compactNative) {
+    const holes = Object.values(subPos).filter(p=>p.w>8 && p.h>8).map(p =>
+      `M${p.x+3} ${p.y+3}h${p.w-6}v${p.h-6}h${6-p.w}Z`).join('');
+    candSvgHtml += `<defs><clipPath id="candidate-interiors"><path clip-rule="evenodd" d="M-100000 -100000H100000V100000H-100000Z${holes}"/></clipPath></defs><g clip-path="url(#candidate-interiors)">`;
+  }
   let pillsHtml = '';
 
   function edgeFocusState(it) {
-    if (!hl) return { focused: false, upstream: false, downstream: false, dimmed: false };
+    if (!hl) return { focused: false, upstream: false, dimmed: false };
     const focused = Boolean(hl.codeEdges && hl.codeEdges.has(it.edgeKey));
     const upstream = Boolean(hl.upstreamEdges && hl.upstreamEdges.has(it.edgeKey));
-    const downstream = Boolean(hl.downstreamEdges && hl.downstreamEdges.has(it.edgeKey));
-    return { focused, upstream, downstream, dimmed: !focused };
+    return { focused, upstream, dimmed: !focused };
   }
 
   // Draw dimmed edges first, then normal/cross-branch, then focused lineage on top so active paths always win!
@@ -1595,49 +1602,15 @@ function renderUnifiedSvgEdges() {
     const fs = edgeFocusState(it);
     const dimmed = fs.dimmed;
 
-    let strokeCol, arrId, sw, opacity, dotR, dashAttr;
+    const strong = it.isPivot || it.isCrossBranch;
+    const sw = dimmed ? 1 : fs.focused ? 1.65 : strong ? 1.4 : 1.25;
+    const dotR = dimmed ? 1.8 : fs.focused ? 2.6 : 2.2;
+    const opacity = dimmed ? 0.14 : 1;
+    const dashAttr = it.isPivot ? 'stroke-dasharray="5,4"' : '';
+    let strokeCol = 'var(--code-lineage)', arrId = 'arr-code';
     if (it.isPivot) {
       strokeCol = '#ef4444';
       arrId = 'arr-pivot';
-      sw = fs.focused ? 2.5 : (dimmed ? 1.6 : 2.0);
-      opacity = dimmed ? 0.14 : (fs.focused ? 1.0 : 0.90);
-      dotR = fs.focused ? 3.8 : 3.2;
-      dashAttr = 'stroke-dasharray="5,4"';
-    } else if (fs.focused && fs.upstream) {
-      strokeCol = 'var(--day-blue, #60a5fa)';
-      arrId = 'arr-code-active';
-      sw = 2.6;
-      opacity = 1.0;
-      dotR = 4.0;
-      dashAttr = '';
-    } else if (fs.focused && fs.downstream) {
-      strokeCol = '#38bdf8';
-      arrId = 'arr-code-child';
-      sw = 2.2;
-      opacity = 0.94;
-      dotR = 3.5;
-      dashAttr = '';
-    } else if (fs.focused) {
-      strokeCol = 'var(--day-blue, #60a5fa)';
-      arrId = 'arr-code-active';
-      sw = 2.3;
-      opacity = 0.96;
-      dotR = 3.6;
-      dashAttr = '';
-    } else if (it.isCrossBranch) {
-      strokeCol = '#3b82f6';
-      arrId = 'arr-code';
-      sw = dimmed ? 1.6 : 2.3;
-      opacity = dimmed ? 0.14 : 0.96;
-      dotR = dimmed ? 2.8 : 3.6;
-      dashAttr = '';
-    } else {
-      strokeCol = 'var(--day-blue, #60a5fa)';
-      arrId = 'arr-code-soft';
-      sw = dimmed ? 1.5 : 1.8;
-      opacity = dimmed ? 0.14 : 0.72;
-      dotR = dimmed ? 2.6 : 3.1;
-      dashAttr = '';
     }
 
     const foldNote = (srcA.folded || dstA.folded) ? '（含已折叠端点，点击展开）' : '';
@@ -1649,13 +1622,13 @@ function renderUnifiedSvgEdges() {
     candSvgHtml += `<g class="edge-group" opacity="${opacity}" style="color:${strokeCol}">
       <path class="edge-hit" d="${dHit}" fill="none" stroke="transparent" stroke-width="10" data-tip-head="${tipHead}" data-tip-body="${tipBody}"></path>
       <path class="edge-line" d="${d}" stroke="${strokeCol}" stroke-width="${sw}" ${dashAttr} fill="none" marker-end="url(#${arrId})"/>
-      <circle cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="${dotR}" fill="${strokeCol}" stroke="var(--day-canvas, #0b101b)" stroke-width="1.4" style="pointer-events:none"/>
+      <circle cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="${dotR}" fill="${strokeCol}" stroke="var(--day-canvas, #0b101b)" stroke-width="1" style="pointer-events:none"/>
     </g>`;
 
     const touchesPrimaryAttempt = Boolean(
       hl && hl.mode === 'attempt' && (e.source === hl.primaryCand || e.target === hl.primaryCand)
     );
-    const showPillText = it.pillText || (touchesPrimaryAttempt && !it.vertical ? (e.type === 'absorbed' ? '吸收优化' : it.isPivot ? '转向 · pivoted_from' : '代码继承 · code_from') : '');
+    const showPillText = it.pillText || (touchesPrimaryAttempt && !model.compactNative ? (e.type === 'absorbed' ? '吸收优化' : it.isPivot ? '转向 · pivoted_from' : '代码继承 · code_from') : '');
     if (showPillText && !it.intra && !dimmed) {
       const bw = estimatePillWidth(showPillText);
       const bh = 20;
@@ -1671,9 +1644,24 @@ function renderUnifiedSvgEdges() {
     }
   }
 
+  if (model.compactNative) candSvgHtml += '</g>';
   candSvgHtml += pillsHtml;
 
   edgesSvg.innerHTML = stratSvgHtml + (candSvg === edgesSvg ? candSvgHtml : '');
   if (candSvg !== edgesSvg) candSvg.innerHTML = candSvgHtml;
   sizeDagCanvas([...new Set([edgesSvg, candSvg])], pos, subPos);
+}
+
+function candidateDecision(candidate, result) {
+  return (!candidate.strategy_conflict || result.decision_scope === 'candidate') &&
+    typeof result.decision?.hypothesis === 'string' && result.decision.hypothesis;
+}
+
+function candidateConflict(candidate, detail=false) {
+  const ids = candidate?.strategy_conflict;
+  if (!Array.isArray(ids) || ids.length < 2) return '';
+  const title = viewerText('策略归属冲突','Strategy conflict');
+  const note = detail ? viewerText('同一份源码登记在多个策略下，暂不归入任何策略。',
+    'Identical source was registered under multiple strategies and remains unassigned.') : '';
+  return `<div class="strategy-explanation" style="color:var(--day-amber,#fcd34d)">${title} · ${esc([...ids].sort((a,b)=>a.localeCompare(b,'en',{numeric:true})).join(' / '))}${note ? '<br>'+note : ''}</div>`;
 }

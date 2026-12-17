@@ -72,3 +72,24 @@ def test_managed_candidate_without_registered_run_binds_once_by_full_source(tmp_
     record["response"] = dict(result, evaluation_id="d"*32, candidate_files={"kernel.py": "a"*64})
     _collect_bench_result(record, dict(run_id="test", evaluated_candidate_id=cid), candidates)
     assert len(candidates[cid]["bench_results"]) == 1
+
+
+def test_same_source_diagnostics_and_independent_event_control():
+    assets = Path(__file__).resolve().parents[1] / "harness_tracer/viewer/assets/js"
+    js = "const LIVE_API=null, DAG={};\n" + (assets / "state.js").read_text() + (assets / "matrix.js").read_text()
+    drawer = (assets / "drawer.js").read_text()
+    js += drawer[drawer.index("function priorExperimentCard"):drawer.index("function nativeCandidateCards")]
+    js += """
+function reportFieldTable(rows){return JSON.stringify(rows)}
+const diag = {generation:'g', run:'test', evaluation_id:'d', experiment_role:'diagnostic',
+  started_at:'2026-01-01T00:02:00Z',diagnostic:'<test>'};
+const bench = {generation:'g',run:'suite',evaluation_kind:'bench',prior_diagnostic_ids:['d'],
+  started_at:'2026-01-01T00:01:00Z',timing_mode:'profiler_task',objective:'kernel',
+  cases:{x:{candidate_ms:[2,4],event_samples_ms:{candidate:[5,7]}}},case_status:{x:'measured'}};
+const oh = {tilelang_measurements:{rows:[diag,bench,{...diag,generation:'other',diagnostic:'unrelated'}]}};
+console.log(JSON.stringify([priorExperimentCard([bench],oh),renderTilelangMeasurements(oh.tilelang_measurements,oh)]));
+"""
+    card, matrix = json.loads(subprocess.check_output(["node", "-e", js], text=True))
+    assert card.index("00:01:00") < card.index("00:02:00")
+    assert "unrelated" not in card and "data-jump-run" not in card and "&lt;test&gt;" in card
+    assert "Kernel 3 ms" in matrix and "Event 6 ms" in matrix

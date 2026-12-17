@@ -17,6 +17,8 @@
 
 ## 体验 TileLang Harness 白盒时间线
 
+只看实时页面或生成报告时，按 [独立安装指引](INSTALL.md#standalone-viewer-for-harness-insight) 安装 wheel 即可。用 `harness-tracer capabilities --json` 检查当前环境是否支持 `tilelang-harness/whitebox@1` 的实时和离线模式。实时预览默认展示紧凑的性能视图。需要查看单轮测量、未完成评测或详细对比时，可导出离线报告。
+
 在 Agent 中运行 [`$harness-tracer-example`](.agents/skills/harness-tracer-example/SKILL.md)。示例会创建一个空白工作区，在本机 CPU 上优化四位整数矩阵乘法。离线页面展示循环换序、转置、尾块失败与修复、位平面归约，以及按归约深度分派后的独立复测。命令行也可以直接运行。
 
 ```bash
@@ -26,14 +28,54 @@ python3 .agents/skills/harness-tracer-example/scripts/demo.py \
 
 示例需要 Python 3.10+ 和支持阶段记录的 TileLang Harness 版本。输出中的 `viewer_path` 指向离线 HTML，`cpu_diagnostic_measurements` 给出四组尺寸的本机复测结果。
 
-使用支持原生采集的 TileLang Harness 时，第一次评测就会记录阶段时间。已有项目可随时打开，以下示例在算子工作区运行，将 `decode` 换为项目名。
+如果所用版本提供 `tilelang-harness trace --live` 命令，第一次评测就会记录阶段时间。已有项目可随时打开，以下示例在算子工作区运行，将 `decode` 换为项目名。
 
 ```bash
-harness-tracer sync-harness --project-dir .tilelang-harness/decode
-harness-tracer --dir .tilelang-harness/decode/tracing --trace harness-decode serve --follow-harness
+tilelang-harness trace --project decode --whitebox > whitebox.json
+harness-tracer whitebox whitebox.json --output report.html
+tilelang-harness trace --project decode --live
 ```
 
-第一条命令生成离线页面，第二条提供随运行更新的本机页面。宿主工具区间、候选归属和硬件校准均依赖来源证据，页面保留未观测状态。
+独立渲染只需 JSON，无需安装生产端或复制项目目录。可用 `whitebox -` 接收标准输入，`--meta PATH` 另存面板数据。若生产端已原子更新文件，使用 `harness-tracer whitebox whitebox.json --live` 跟随。仅监听本机，忽略同代重复或过期版本。报告可能包含命令、源码和输出，分享前请检查。
+
+### 实时预览与离线分析
+
+仅安装复盘技能时，在算子工作区用以下命令生成报告。将脚本路径替换为宿主实际安装位置。
+
+```sh
+review=.agents/skills/harness-insight/scripts/insight.py
+python3 -I "$review" --project decode --live
+python3 -I "$review" --project decode --whitebox | harness-tracer whitebox - --output report.html
+```
+
+实时预览时打开终端输出的本机网址，浏览器自动跟随快照，Ctrl+C 结束。离线 HTML 固定在生成时的状态。有性能数据时默认打开性能分析，存在可用的 Roofline 数据时优先展示 Roofline。
+
+打开「性能分析」，四个视图共享分组和 Shape 筛选。版本演进、Roofline 和资源分解可按单次评测勾选轮次。已有确认标注时可选「仅确认轮」。历史用途已知时可以在复盘命令中重复添加 `--role EVAL_ID=confirmation`。运行名不作为用途证据。性能矩阵保留原始评测。候选详情中的「Roofline」直接定位到当前 C，保留可比的参照版。离线链接可在 HTML 路径后附加下表中的片段。
+
+| 视图 | 链接片段 | 读法 |
+| --- | --- | --- |
+| 性能矩阵 | `#performance/matrix` | 每次评测一行。点击候选回到演进图。筛选用例后不重算整组排名。 |
+| 版本演进 | `#performance/trend` | 分开查看不同基线代次、计时方式和评测资格。每个 C 按用例取各轮配对比或各轮延迟中位数的中位数。逐项最佳可能来自不同 C，不能替代晋升记录。 |
+| Roofline | `#performance/roof` | 在双对数图、版本轨迹和逐项延迟之间切换。拖框放大，双击还原，单击锁定。密集处可从「邻近点」选择。 |
+| 资源分解 | `#performance/resources` | 默认由运算量、流量与峰值推算计算和访存预算。模型下界取各项预算的最大值。BWU 和 MFU 表示相对吞吐率，不能单凭比例判定实际瓶颈。 |
+
+页面只读取现有 JSON。它不会启动测量、采集 PMU 或填充缺失的硬件常量。独立分析只有明确绑定评测与用例时才关联到 C。含设备任务的报告可从 `#performance/roof/kernel` 打开。目录上限、校准上限、设备任务和整次调用分别展示。
+
+**Roofline 的输入**　直接使用 Harness 已有的独立调用或 `metrics.roofline`。输入读取 `arguments` 或 `result.inputs` 中的 `ops`、`bytes_moved` 和 `duration_ms`，上限读取 `result.peak_gflops`、`result.memory_bandwidth_gbps`。自定义离线分析可以在导出副本的 `result` 中补充以下可选字段，注明来源并保留原记录。
+
+| 信息 | 字段与读法 |
+| --- | --- |
+| 对照范围 | `timing_scope` 区分计时窗口。`dimensions` 可含 `layout`、`mode`、`batch`。外部数据需明确 `comparison_id`、`case` 和 `series` 才能跨行比较。`series` 含 `id`、`label`、`order`、`source` 与 `role`。可选角色为 `baseline`、`version`、`current`、`best`、`target`。逐项最佳与目标不参与版本胜率。 |
+| 下界 | `budget.resources` 每项含 `name`、`time_us`，可附 `formula` 与 `source`。取时间最大值，缺项或数值无效时留空。`bidirectional_gbps` 仅作图上参考。计算强度和达成率使用同一点的计算量、流量和计时。 |
+| 设备证据 | `kernel_profile.roofline` 单列设备任务，可附 `kernel_profile.samples_us`。`pmu.metrics` 每项含 `label`、`value_pct` 和 `source`，频率与最短耗时使用 `pmu.frequency_mhz`、`pmu.min_us`。多轮聚合保留各轮原始记录，汇总点不借用单轮 PMU。 |
+
+有完整的同轮 `paired_baseline.result` 且口径一致时，默认用配对基线，冻结 C0 可另选。延迟比先对每个用例取当前和参照两版的中位耗时之比，再对可比用例取等权几何平均。已有配对比 `paired_candidate_to_baseline_ratio` 仅在 `paired_reference_id` 或配对基线的候选 ID 与参照一致时单列。两种统计均不改写冻结评测、权重和晋升结果。
+
+### 旧目录导入兼容模式
+
+旧项目仍可使用 `sync-harness --project-dir .tilelang-harness/decode` 和 `serve --follow-harness`。以下目录规则只适用于兼容模式。
+
+无账本时，`harness-decode`、`live-decode` 和离线 `--whitebox` 都按相同的基线代次和源码识别 C。默认读取项目下的 `tracing/strategy-report.json`，只为明确归纳的 C 显示 N。展示编号保存在 `tracing/candidate-index.json`，迁移时请一并保留。旧报告的源码 ID 只在唯一匹配时沿用，跨代有歧义时需更新报告中的候选 ID。严格模式直接使用账本的 N/C。宿主工具区间、候选归属和硬件校准均依赖来源证据，页面保留未观测状态。
 
 ## 配合 Operator Harness 使用
 

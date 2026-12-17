@@ -1,6 +1,47 @@
-# Installing `harness-tracer` (Agent Self-Install Guide)
+# Install harness-tracer
 
-This document is designed to be read and executed directly by an AI coding agent (Antigravity, Claude Code, Codex, Cursor, etc.). Follow the steps below to install the `harness-tracer` skill and `harness-tracer` CLI.
+## Standalone viewer for Harness Insight
+
+Python 3.9+ is sufficient for the viewer. Harness Insight requires Python 3.10+.
+The viewer has no runtime dependencies. No device stack, skill mount or changes
+to the operator project are required. Use a separate environment on the machine
+that reads the snapshots.
+
+Download the wheel and SHA256SUMS together from the
+[release page](https://github.com/mmyy1217/harness-tracer/releases).
+For offline use, copy both files to the destination. In that directory, run
+the following on macOS or Linux with a Python installation that provides venv
+and pip. Stop if the checksum fails.
+
+```sh
+wheel=harness_tracer-0.3.0-py3-none-any.whl
+grep -F "  $wheel" SHA256SUMS | shasum -a 256 -c - &&
+envdir="$HOME/.local/share/harness-tracer/0.3.0" &&
+python3 -m venv "$envdir" &&
+"$envdir/bin/python" -m pip install --no-index --no-deps "./$wheel" &&
+"$envdir/bin/harness-tracer" capabilities --json
+```
+
+On Windows use the environment's Scripts directory and python.exe.
+Check that whitebox.schemas includes tilelang-harness/whitebox@1 and that
+whitebox.live and whitebox.offline are true. The probe loads both asset
+bundles without opening a port or creating a trace. If the command is missing,
+check the selected environment. To upgrade, install the new release in its own
+directory, verify it, then select that directory for your next launch.
+
+```sh
+# Use an existing portable snapshot for an offline report.
+"$envdir/bin/harness-tracer" whitebox snapshot.json --output report.html
+
+# For a live project, set review to the installed Insight script.
+# Run this in the operator workspace, replacing demo with the project name.
+review=.agents/skills/harness-insight/scripts/insight.py
+PATH="$envdir/bin:$PATH" python3 -I "$review" --project demo --live --port 0
+```
+
+The loopback URL is printed at startup. Stop the preview with Ctrl+C.
+For viewer-only use, stop here. The following instructions are for users
+who also want the independent tracing skill from a source checkout.
 
 ## 1. Locate the Repository
 
@@ -8,8 +49,6 @@ Determine `REPO_DIR` (the local directory containing this `INSTALL.md`, `SKILL.m
 
 - If the user gave you a **local path** (e.g. `/path/to/harness-tracer`), use that absolute path as `REPO_DIR`.
 - If the user gave you a **remote Git URL**, clone it to `~/.local/share/harness-tracer` (or pull if it already exists) and set `REPO_DIR` to that path.
-
-For an existing checkout, keep its directory and rename existing skill mounts from `agent-tracing` to `harness-tracer`. Update its remote with `git -C "$REPO_DIR" remote set-url origin https://github.com/mmyy1217/harness-tracer.git`. If migrating the old pip distribution, uninstall `agent-tracing` in that same Python environment before installing `harness-tracer` so both distributions do not own the same CLI.
 
 ## 2. Mount the Skill
 

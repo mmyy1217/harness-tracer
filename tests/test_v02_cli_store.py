@@ -253,9 +253,9 @@ def test_config_defaults_and_smart_run_inference(tmp_path: Path):
 
 
 def test_version_doctor_repair_upgrade_and_render_all(tmp_path: Path):
-    assert harness_tracer.__version__ == "0.2.0"
+    assert harness_tracer.__version__ == "0.3.0"
 
-    # --version / -V exits 0 and prints 0.2.0
+    # --version / -V exits 0 and prints 0.3.0
     for flag in ("--version", "-V"):
         buf = io.StringIO()
         try:
@@ -264,7 +264,7 @@ def test_version_doctor_repair_upgrade_and_render_all(tmp_path: Path):
             assert False, "Expected SystemExit from --version"
         except SystemExit as exc:
             assert exc.code == 0
-        assert "0.2.0" in buf.getvalue()
+        assert "0.3.0" in buf.getvalue()
 
     # Set up workspace with a symlinked skill mount and two traces
     skill_src = tmp_path / "skill_repo"
@@ -295,7 +295,7 @@ def test_version_doctor_repair_upgrade_and_render_all(tmp_path: Path):
         rc, out, _ = _capture_cli(["--dir", str(base_dir), "doctor", "--json"])
         assert rc == 0
         rep = json.loads(out)
-        assert rep["version"] == "0.2.0"
+        assert rep["version"] == "0.3.0"
         assert rep["skill_mount"]["status"] == "ok"
         assert any(m["mode"] == "symlink" and m["skill_md"] for m in rep["skill_mount"]["mounts"])
         assert rep["trace"]["status"] == "ok"
@@ -329,7 +329,10 @@ def test_version_doctor_repair_upgrade_and_render_all(tmp_path: Path):
 
     # upgrade (mock subprocess.run to avoid network/git mutation in worktree)
     fake_proc = subprocess.CompletedProcess(["git", "pull", "--ff-only"], 0, "Already up to date.\n", "")
-    with mock.patch("harness_tracer.cli.subprocess.run", return_value=fake_proc) as mocked_run:
+    # A source distribution may be unpacked outside a Git working tree.
+    (skill_src / ".git").mkdir()
+    with mock.patch("harness_tracer.cli.__file__", str(skill_src / "harness_tracer" / "cli.py")), \
+            mock.patch("harness_tracer.cli.subprocess.run", return_value=fake_proc) as mocked_run:
         rc, out, _ = _capture_cli(["upgrade", "--json"])
         assert rc == 0
         up = json.loads(out)

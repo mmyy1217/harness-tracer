@@ -136,4 +136,3 @@ function renderProfiling() {
       ${perAttempt || '<div class="empty-state">暂无尝试记录</div>'}
     </div>`;
 }
-

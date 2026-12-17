@@ -34,10 +34,12 @@ def test_project_codex_host_session_keeps_activity_outside_bench(tmp_path):
     records = [
         dict(operation="session_start", project="demo", source="codex_exec",
              clock_domain="host:local", time_basis="launcher_receive"),
+        dict(operation="turn_start", at="2026-01-01T00:00:00Z"),
         dict(operation="tool_start", span_id="item_1", tool="command_execution",
              activity="check", command=["pytest"], at="2026-01-01T00:00:01Z"),
         dict(operation="tool_end", span_id="item_1", status="failed", exit_code=1,
              duration_s=4, at="2026-01-01T00:00:05Z", aggregated_output="private"),
+        dict(operation="message_received", at="2026-01-01T00:00:06Z", text="private"),
         dict(operation="tool_start", span_id="item_2", tool="file_change",
              activity="edit", at="2026-01-01T00:00:10Z"),
     ]
@@ -46,6 +48,9 @@ def test_project_codex_host_session_keeps_activity_outside_bench(tmp_path):
 
     view = native_activity(project)
     first, second = view["spans"]
+    assert [first["sequence"], second["sequence"]] == [3, 6]
+    assert [(m["operation"], m["sequence"]) for m in view["markers"]] == [
+        ("turn_start", 2), ("message_received", 5)]
     assert first["source"] == "codex_exec" and first["run"] is None and first["clock_domain"] == "host:local"
     assert first["command"] == ["pytest"] and first["exit_code"] == 1 and first["duration_s"] == 4
     assert second["activity"] == "edit" and "ended_at" not in second
@@ -293,3 +298,288 @@ def test_conflicting_card_producer_does_not_create_knowledge_edges(tmp_path):
         response={"operation": "kb", "ok": True, "result": {"distilled": {"id": "old"}}}))
     event, = knowledge_activity(project, {"C0": {"search_node_id": "N0", "bench_results": [{"evaluation_id": "E"}]}})
     assert event["context_conflict"] and event["producer"] is None and event["producer_node"] is None
+
+
+def test_live_candidate_start_finish_and_new_code_after_analysis(tmp_path):
+    from harness_tracer.harness.live import HarnessPreview
+    from harness_tracer.harness_sync import find_harness_managed_trace_conflict
+    from harness_tracer.store import TraceStore
+
+    ws = tmp_path.resolve()
+    project = ws / ".tilelang-harness/demo"
+    project.mkdir(parents=True)
+    (project / "spec.json").write_text('{"cases":{"small":{}}}')
+    store = TraceStore(base_dir=project / "tracing", workspace_root=ws, trace_id="live-demo")
+    follower = HarnessPreview(store, find_harness_managed_trace_conflict(store.base_dir, store.trace_id))
+    store.trace_dir.mkdir(parents=True, exist_ok=True)
+    (store.trace_dir / "live-preview.json").write_text('{"port":42}')
+
+    def view():
+        assert follower.check(42) == {"state": "current"}
+        return store.load_meta()["operator_harness"]
+
+    def event(op, key, parents):
+        return dict(schema="tilelang-harness/history@1", arguments=dict(operation=op),
+                    response=dict(operation=op, run="main", evaluation_id=key * 32,
+                                  candidate_files={"a.py": key * 64}, evaluation_kind="bench",
+                                  decision=dict(hypothesis="tile"), parents=parents, cases={}))
+
+    assert not view()["candidates"]
+    start = event("evaluation_start", "a", [])
+    _history(project, "main", start)
+    cid, = view()["candidates"]
+    assert not view()["strategy_nodes"]
+    attempts = [start, event("bench", "a", [])]
+    _history(project, "main", *attempts)
+    assert len(view()["candidates"][cid]["bench_results"]) == 1
+    report = project / "tracing/strategy-report.json"
+    report.write_text(json.dumps(dict(strategies=[dict(title="tile", basis="diff", candidate_ids=[cid])])))
+    node, = view()["strategy_nodes"]
+    _history(project, "main", *attempts, event("evaluation_start", "b", ["a" * 32]))
+    updated = view()
+    assert updated["strategy_nodes"] == [node]
+    child, = set(updated["candidates"]) - {cid}
+    assert updated["candidates"][child]["parents"] == [cid]
+    report.write_text("{")
+    _history(project, "main", *attempts, event("bench", "b", ["a" * 32]))
+    assert follower.check(42)["state"] == "projection_mismatch"
+    latest = store.load_meta()["operator_harness"]
+    assert latest["strategy_nodes"] == [node]
+    assert "evaluation_terminal" not in latest["candidates"][child]["bench_results"][0]
+
+
+def test_clock_projection_checks_four_timestamps(tmp_path):
+    from harness_tracer.harness.native_activity import native_activity
+    root = tmp_path.resolve()
+    folder = root / 'clock-alignments'
+    folder.mkdir()
+    sample = dict(schema='tilelang-harness/clock-alignment@1', source_clock='host:b', target_clock='host:a',
+                  timestamps_ns=['10', '112', '122', '24'], offset_ns='-100', uncertainty_ns='2')
+    (folder/'valid.json').write_text(json.dumps(sample))
+    (folder/'invalid.json').write_text(json.dumps(dict(sample, offset_ns='100')))
+    view = native_activity(root)
+    assert len(view['alignments']) == 1 and view['alignments'][0]['offset_ns'] == '-100'
+    assert view['gaps'][0]['source'] == 'invalid.json'
+
+
+def test_live_identity_and_winners_across_replays(tmp_path):
+    from harness_tracer.harness.live import HarnessPreview
+    from harness_tracer.harness_sync import find_harness_managed_trace_conflict
+    from harness_tracer.store import TraceStore
+    from harness_tracer.graph import build_dag
+
+    ws = tmp_path.resolve()
+    project = ws / ".tilelang-harness/demo"
+    files = {"kernel.py": "1" * 64}
+
+    def event(run, op, generation, eid, sec, **fields):
+        return dict(schema="tilelang-harness/history@1", timestamp=f"2026-01-01T00:00:{sec:02d}Z",
+                    arguments=dict(operation=op), response=dict(run=run, operation=op, evaluation_id=eid,
+                    generation=generation, candidate_files=files, cases={}, **fields))
+
+    first, second, repeat = (x * 32 for x in "abc")
+    _history(project, "zeta", event("zeta", "bench", "old", first, 10, ok=False))
+    store = TraceStore(base_dir=project / "tracing", workspace_root=ws, trace_id="live-demo")
+    follower = HarnessPreview(store, find_harness_managed_trace_conflict(store.base_dir, store.trace_id))
+    store.trace_dir.mkdir(parents=True, exist_ok=True)
+    (store.trace_dir / "live-preview.json").write_text('{"port":42}')
+
+    def view():
+        assert follower.check(42) == {"state": "current"}
+        return store.load_meta()["operator_harness"]
+
+    old, = view()["candidates"]
+    assert view()["candidates"][old]["version_number"] == 1
+    start = event("alpha", "evaluation_start", "new", second, 15, evaluation_kind="bench", parents=[first])
+    _history(project, "alpha", start)
+    pending = view()
+    cid, = set(pending["candidates"]) - {old}
+    assert not pending["candidates"][cid]["parents"]
+    row = next(r for r in pending["tilelang_measurements"]["rows"] if r["evaluation_id"] == second)
+    assert not row["complete"] and "recorded_at" not in row
+    end = event("alpha", "bench", "new", second, 24, ok=True, parents=[first])
+    _history(project, "alpha", start, end, event("alpha", "promote", "new", second, 25, ok=True, promoted=True),
+             event("alpha", "bench", "new", repeat, 30, ok=True))
+    (project / "baseline.json").write_text('{"generation":"new"}')
+    winner = dict(generation="new", run="alpha", evaluation_id=second, candidate_files=files)
+    (project / "best.json").write_text(json.dumps(winner))
+    (project / "group_best.json").write_text(json.dumps(dict(generation="new", groups={"q6": winner})))
+    final = view()
+    assert final["candidates"][cid]["version_number"] == 2 and not final["candidates"][cid]["parents"]
+    assert build_dag(store)["promoted_attempt_id"] == cid
+    rows = {r["evaluation_id"]: r for r in final["tilelang_measurements"]["rows"]}
+    assert rows[second]["current_best"] and rows[second]["current_groups"] == ["q6"]
+    assert rows[second]["recorded_at"] == end["timestamp"] and rows[second]["started_at"] == start["timestamp"]
+    assert not rows[repeat].get("current_best") and not rows[repeat]["promoted"]
+    offline = sync_harness_project(project, whitebox=True)
+    projected = json.loads(Path(offline["viewer_path"]).with_name("meta.json").read_bytes())["operator_harness"]
+    assert projected["candidates"] == final["candidates"]
+    (project / "best.json").write_text(json.dumps(dict(winner, candidate_files={"bad": "digest"})))
+    revised = view()
+    assert not build_dag(store)["promoted_attempt_id"]
+    assert any(row.get("promoted") for row in revised["tilelang_measurements"]["rows"])
+
+
+def test_live_preview_follows_new_strict_ledger(tmp_path):
+    from harness_tracer.harness.live import HarnessPreview
+    from harness_tracer.harness_sync import find_harness_managed_trace_conflict
+    from harness_tracer.store import TraceStore
+
+    ws = tmp_path.resolve()
+    root = ws / ".tilelang-harness/demo"
+    root.mkdir(parents=True)
+    (root / "spec.json").write_text('{"cases":{"small":{}}}')
+    store = TraceStore(base_dir=root / "tracing", workspace_root=ws, trace_id="live-demo")
+    store.trace_dir.mkdir(parents=True, exist_ok=True)
+    (store.trace_dir / "live-preview.json").write_text('{"port":42}')
+    preview = HarnessPreview(store, find_harness_managed_trace_conflict(store.base_dir, store.trace_id))
+    assert preview.check(42)["state"] == "current"
+    (root / "search").mkdir()
+    tree = dict(schema="tilelang-harness/search@1", project_id="demo", nodes={}, candidates={}, generations={})
+    (root / "search/tree.json").write_text(json.dumps(tree))
+    assert preview.check(42)["state"] == "current"
+    assert find_harness_managed_trace_conflict(store.base_dir, store.trace_id)
+    assert store.load_meta()["operator_harness"]["project"]["tree_schema"] == tree["schema"]
+
+
+def test_legacy_command_output_is_filtered_in_viewer(tmp_path):
+    from harness_tracer.harness.native_activity import native_activity
+
+    root = tmp_path / "demo"
+    journal = root / "host-sessions/legacy.jsonl"
+    journal.parent.mkdir(parents=True)
+    rows = [dict(operation="session_start", project="demo", source="codex_exec",
+                 clock_domain="host:local", time_basis="launcher_receive"),
+            dict(operation="tool_end", span_id="t", tool="command_execution", at="2026-01-01T00:00:00Z",
+                 command_text='curl -H "Cookie: a=FIRST; b=SECOND"', stdout="x" * 300000)]
+    journal.write_text("".join(json.dumps(dict(r, schema="tilelang-harness/host-session@1")) + "\n" for r in rows))
+    span, = native_activity(root)["spans"]
+    assert span["details_truncated"] and span["details_redacted"]
+    assert "SECOND" not in span["command_text"] and len(span["stdout"]) == 262144
+
+
+def test_legacy_unidentified_repeats_and_cached_native_upgrade(tmp_path):
+    from harness_tracer.graph import build_dag
+    from harness_tracer.harness.tilelang_history import collect_native_runs
+    from harness_tracer.store import TraceStore
+    ws = tmp_path.resolve()
+    root = ws / ".tilelang-harness/demo"
+
+    def event(op, sha):
+        field = "frozen_files" if op == "freeze" else "candidate_files"
+        return dict(schema="tilelang-harness/history@1", arguments=dict(operation=op),
+                    response=dict(operation=op, run="trial", generation="g", cases={}, **{field: {"a.py": sha * 64}}))
+
+    _history(root, "trial", event("freeze", "a"), event("bench", "b"), event("probe", "c"))
+    store = TraceStore(base_dir=root / "tracing", workspace_root=ws, trace_id="harness-demo")
+    store.trace_dir.mkdir(parents=True, exist_ok=True)
+    # Simulate the old default trace with op-specific IDs and unscoped hashes.
+    from unittest.mock import patch
+    with patch("harness_tracer.harness_sync.collect_native_runs",
+               side_effect=lambda *args, **kwargs: collect_native_runs(*args)):
+        sync_harness_project(root)
+    sync_harness_project(root)
+    dag = build_dag(store)
+    view = dag["operator_harness"]
+    assert len(dag["attempts"]) == len(view["candidates"]) == 3
+    assert all(a["items"] for a in dag["attempts"])
+    assert len({r["candidate_id"] for r in view["tilelang_measurements"]["rows"]} - {None}) == 3
+    assert not sync_harness_project(root)["rendered"]
+
+
+def test_unmarked_aa_is_a_real_version_and_keeps_capture_receipts(tmp_path):
+    from harness_tracer.harness.native_activity import native_activity
+    project = tmp_path.resolve() / ".tilelang-harness/demo"
+
+    def trial(run, eid, state):
+        return dict(schema="tilelang-harness/history@1", arguments=dict(operation="bench"),
+                    response=dict(operation="bench", run=run, generation="g", evaluation_id=eid, cases={},
+                                  candidate_files={"file.py": "1" * 64}, phase_trace=dict(enabled=True, host_capture=state)))
+
+    def candidate():
+        output = sync_harness_project(project)
+        view = json.loads(Path(output["viewer_path"]).with_name("meta.json").read_bytes())["operator_harness"]
+        record, = view["candidates"].values()
+        return record
+
+    _history(project, "aa", trial("aa", "a" * 32, "not_requested"))
+    assert candidate()["version_number"] == 1
+    eid = "b" * 32
+    path = _history(project, "work", trial("work", eid, "pending"))
+    assert native_activity(project)["gaps"][0]["detail"] == "pending"
+    path.with_name("host-capture.jsonl").write_text(json.dumps(dict(
+        response=dict(evaluation_id=eid, host_capture="unavailable"))) + "\n")
+    assert native_activity(project)["gaps"][0]["detail"] == "unavailable"
+    row = candidate()
+    assert row["version_number"] == 1 and row["origin_run"] == "aa"
+    assert any(result["host_capture"] == "unavailable" for result in row["bench_results"])
+
+
+def test_plan_citation_is_not_a_per_candidate_citation(tmp_path):
+    from harness_tracer.harness.whitebox import planned_groups
+    from harness_tracer.harness.tilelang_history import knowledge_activity
+
+    project = tmp_path / "study"
+    receipt = dict(id="kb/r", run="kb", project="study", card="A",
+                   backend="local", sha256=hashlib.sha256(b"A").hexdigest())
+    _history(project, "kb", dict(schema="tilelang-harness/history@1", arguments={"read": "A"},
+        response=dict(operation="kb", ok=True, result=dict(content="A", backend="local", receipt=receipt))))
+    ref = dict(kind="knowledge", read_id="kb/r", contribution="reuse")
+    node = dict(id="N1", references=[ref], parents=[], generation="g", hypothesis="pack")
+    binding = dict(strategy_id="N1", generation="g", planned_at="now")
+    data = dict(schema="tilelang-harness/plans@1", nodes={"N1": node}, runs={"old": binding, "new": binding})
+
+    def batch(run, **fields):
+        return dict(run=run, generation="g", plan=binding, **fields,
+                    decision=dict(hypothesis="pack", origin="referenced", references=[ref.copy()]))
+
+    candidates = {"C1": dict(bench_results=[batch("old"), batch("old")]),
+                  "C2": dict(bench_results=[batch("new", decision_scope="candidate")])}
+    group, = planned_groups(candidates, data)
+    event, = knowledge_activity(project, candidates, {"N1": group})
+    assert [(c.get("node"), c.get("candidate")) for c in event["citations"]] == [(None, "C2"), ("N1", None)]
+    assert candidates["C1"]["bench_results"][0]["decision_scope_inferred"]
+
+
+def test_late_native_snapshot_refresh_without_new_history(tmp_path):
+    from harness_tracer.harness.live import HarnessPreview
+    from harness_tracer.harness_sync import find_harness_managed_trace_conflict
+    from harness_tracer.store import TraceStore
+    project = tmp_path.resolve() / ".tilelang-harness/demo"
+    code = b"print(42)"
+    sha = hashlib.sha256(code).hexdigest()
+    _history(project, "r", dict(schema="tilelang-harness/history@1", arguments=dict(operation="bench"),
+             response=dict(operation="bench", run="r", evaluation_id="a"*32, cases={}, candidate_files={"a.py": sha})))
+    store = TraceStore(base_dir=project / "tracing", workspace_root=tmp_path.resolve(), trace_id="live-demo")
+    follower = HarnessPreview(store, find_harness_managed_trace_conflict(store.base_dir, store.trace_id))
+    store.trace_dir.mkdir(parents=True, exist_ok=True)
+    (store.trace_dir / "live-preview.json").write_text('{"port":42}')
+    assert follower.check(42)["state"] == "current"
+    assert follower.check(42)["state"] == "current"
+    blob = project / "snapshots" / sha[:12] / sha
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(code)
+    assert follower.check(42)["state"] == "current"
+    item, = store.load_meta()["operator_harness"]["candidates"].values()
+    assert sha in item["source_snapshots"]
+
+
+def test_legacy_interrupted_promotion_and_clock_failure(tmp_path):
+    from harness_tracer.harness.native_activity import native_activity
+    from harness_tracer.harness.performance import measurement_matrix
+    root = tmp_path / ".tilelang-harness/demo"
+    def record(op, **kw):
+        return dict(schema="tilelang-harness/history@1", arguments={"operation": op},
+                    response=dict(operation=op, run="r", evaluation_id="a"*32, **kw))
+
+    _history(root, "r", record("bench", ok=True, promoted=True, promoted_groups=["g"], cases={}),
+             record("promotion_error", error="KeyboardInterrupt"))
+    matrix = measurement_matrix(root, {})
+    row, = matrix["rows"]
+    assert row["ok"] and not row["promoted"] and not row["promoted_groups"] and matrix["warnings"]
+    folder = root / "clock-alignments"
+    folder.mkdir()
+    (folder / "failed.json").write_text(json.dumps({"schema": "tilelang-harness/clock-failure@1",
+                                                     "reason": "worker_changed"}))
+    view = native_activity(root)
+    assert not view["alignments"] and any(g.get("detail") == "worker_changed" for g in view["gaps"])

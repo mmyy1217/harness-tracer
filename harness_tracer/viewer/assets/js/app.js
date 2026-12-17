@@ -1,3 +1,8 @@
+function optimizationCount(oh) {
+  if (!oh?.live_candidates) return (DAG.attempts || []).length;
+  return Object.entries(oh.candidates || {}).filter(([id,c])=>c.version_number>0 && !controlRole(id,oh)).length;
+}
+
 function renderHeader() {
   document.getElementById('tab-materials').style.display = hasMaterials() ? '' : 'none';
   const meta = DAG.meta || {};
@@ -25,6 +30,10 @@ function renderHeader() {
   if (DAG.status && DAG.operator_harness) {
     countsEl.textContent = viewerText('追踪已开启', 'Tracing active');
     countsEl.title = '';
+  } else if (ohData()?.live_candidates && !htl?.runs?.length && !hasMeasuredTiming) {
+    const n=ohData().tilelang_measurements?.rows?.length || 0;
+    countsEl.textContent=n?viewerText(n+' 次评测',n+' evaluations'):'';
+    countsEl.title='';
   } else if (htl && htl.summary && htl.runs.length) {
     const sm = htl.summary;
     const rs = sm.reservation_summary || {};
@@ -33,7 +42,7 @@ function renderHeader() {
     countsEl.textContent =
       `任务调度窗覆盖 ${fmtDur(sm.active_wall_union_s || 0)} (${sm.timed_run_count || 0}/${sm.run_count || 0} 个任务有计时${openPart})`;
     const tipLines = [
-      `候选数: ${(DAG.attempts || []).length}`,
+      `候选数: ${optimizationCount(ohData())}`,
       `任务调度窗覆盖（调度窗并集）: ${fmtDur(sm.active_wall_union_s || 0)}`,
       `最早准入到最晚结束跨度: ${fmtDur(sm.wall_clock_span_s || 0)}`,
       `任务累计时长（含并行重叠）: ${fmtDur(sm.cumulative_run_s || 0)}`,
@@ -169,6 +178,13 @@ function renderHeader() {
     bestEl.title = '';
   }
 
+  const rank = measurementHighlight(ohCur);
+  if (rank) {
+    bestEl.style.display = 'inline-flex';
+    bestEl.textContent = rank.label + ' · ' + rank.names.slice(0, 2).join(' / ') +
+      (rank.names.length > 2 ? ' +' + (rank.names.length - 2) : '');
+    bestEl.title = rank.title;
+  }
   const deliveryLabels = ((ohCur && ohCur.deliveries) || [])
     .filter(d => d.candidate_id)
     .map(d => `交付 ${d.candidate_id}（${d.id} · ${d.readiness || '状态未知'}）`);
@@ -177,8 +193,7 @@ function renderHeader() {
     bestEl.style.display = 'inline-flex';
   }
 
-  const sep1 = document.getElementById('meta-sep-1');
-  if (sep1) sep1.style.display = (bestEl && bestEl.style.display !== 'none') ? 'inline-block' : 'none';
+  if (bestEl.style.display !== 'none') bestEl.style.display = 'block';
 
   const actors = [...new Set((DAG.attempts || []).map(a => a.actor).filter(Boolean))];
   const sel = document.getElementById('actor-filter');
@@ -231,8 +246,8 @@ function renderOhBar() {
     btnBest.style.display = state.view === 'dag' ? '' : 'none';
     const hasBest = hasBestHighlightTarget();
     btnBest.disabled = !hasBest;
-    btnBest.title = hasBest ? viewerText('高亮最优候选及其上游血缘路径', 'Highlight the best candidate and its lineage') :
-      viewerText('当前尚无可高亮的最优路径', 'No best path to highlight');
+    btnBest.title = measurementHighlight(oh)?.title || (hasBest ? viewerText('高亮最优候选及其上游血缘路径', 'Highlight the best candidate and its lineage') :
+      viewerText('当前尚无可高亮的最优路径', 'No best path to highlight'));
     if (!hasBest && state.highlightBest) {
       state.highlightBest = false;
       btnBest.classList.remove('active');
@@ -255,14 +270,15 @@ function renderOhBar() {
   if (leg) {
     if (isHarnessDag) {
       const hasPivot = (DAG.edges || []).some(e => e.type === 'pivoted_from');
-      leg.innerHTML =
+      const flat=oh.live_candidates && !oh.strategy_nodes?.length && !DAG.edges?.length;
+      leg.innerHTML = flat ? viewerText('未登记继承关系，按版本排列。单击查看详情。','No recorded parent links. Select a version for details.') :
         `<div class="legend-item"><span class="legend-line" style="background:#14b8a6"></span>${viewerText('策略分支', 'Strategy branch')}</div>` +
-        `<div class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span><span class="legend-line" style="background:#3b82f6"></span>${viewerText('代码继承', 'Code lineage')} (code_from)</div>` +
+        `<div class="legend-item"><span class="legend-dot" style="background:var(--code-lineage)"></span><span class="legend-line" style="background:var(--code-lineage)"></span>${viewerText('代码继承', 'Code lineage')} (code_from)</div>` +
         (hasPivot ? `<div class="legend-item"><span class="legend-line dashed-red"></span>${viewerText('失败转向', 'Pivot after failure')} (pivoted_from)</div>` : '') +
-        `<div class="legend-item">${viewerText('点策略标题看完整思路 · 点候选看代码 Diff', 'Select a strategy title for the full idea or a candidate for its code diff')}</div>`;
+        `<div class="legend-item">${viewerText('单击查看详情 · 双击居中放大', 'Click for details · Double-click to focus')}</div>`;
     } else {
       leg.innerHTML =
-        '<div class="legend-item"><span class="legend-line" style="background:#3b82f6"></span>code_from（实线=代码继承）</div>' +
+        '<div class="legend-item"><span class="legend-line" style="background:var(--code-lineage)"></span>code_from（实线=代码继承）</div>' +
         '<div class="legend-item"><span class="legend-line" style="background:#10b981"></span>absorbed（实线=融合优化）</div>' +
         '<div class="legend-item"><span class="legend-line dashed-blue"></span>motivated_by（虚线=仅思路参考）</div>' +
         '<div class="legend-item"><span class="legend-line dashed-red"></span>pivoted_from（虚线=失败转向）</div>' +
@@ -270,18 +286,23 @@ function renderOhBar() {
     }
   }
 
+  const hasTimeline=harnessTimelineData();
+  const noTiming=oh?.live_candidates && !hasTimeline && !DAG.global_profiling?.measured_total_s &&
+    !(DAG.attempts || []).some(a=>a.timeline?.length);
+  const tabTimeline=document.getElementById('tab-timeline');
+  if(tabTimeline) tabTimeline.style.display=noTiming && state.view!=='timeline' ? 'none':'';
   const tabProf = document.getElementById('tab-prof');
   if (tabProf) {
-    tabProf.style.display = (harnessTimelineData() || DAG.status) ? 'none' : '';
+    tabProf.style.display = (hasTimeline || DAG.status || noTiming) ? 'none' : '';
   }
   const tabMatrix = document.getElementById('tab-matrix');
   const mxGroups = (oh && Array.isArray(oh.comparison_groups)) ? oh.comparison_groups : [];
   if (tabMatrix) {
     const native = oh?.tilelang_measurements;
-    tabMatrix.style.display = mxGroups.length || native?.rows?.length || native?.rooflines?.length ? '' : 'none';
-    const label = viewerText('对照表', 'Comparison');
+    tabMatrix.style.display = mxGroups.length || native?.rows?.length || native?.rooflines?.length || (LIVE_API && native) ? '' : 'none';
+    const label = viewerText('性能分析', 'Performance');
     tabMatrix.textContent = mxGroups.length > 1 ? `${label} (${mxGroups.length})` : label;
-    tabMatrix.title = viewerText('同口径对照表', 'Compare under the same evaluation conditions');
+    tabMatrix.title = viewerText('同口径对照、版本演进与硬件分析', 'Matrix, trends and hardware analysis');
   }
 
   const syncSlot = document.getElementById('oh-sync-slot');
@@ -326,24 +347,33 @@ function renderOhBar() {
             ? `同步落后 ${proj.sync_lag} 条`
             : (syncIssueWarn ? (syncIssueWarn.message || syncIssueWarn.kind) : `同步异常 (${proj.sync_status})`)));
       syncSlot.innerHTML = `<button type="button" class="oh-chip danger" data-open-warnings="1" title="${esc(syncDetailLines.join('\n'))}">⚠ ${esc(issueTxt)}</button>`;
+    } else if (!LIVE_API && proj.tree_schema==='tilelang-harness/whitebox@1') {
+      syncSlot.innerHTML=`<span class="oh-chip">${viewerText('离线快照','Offline snapshot')}</span>`;
     } else {
       syncSlot.innerHTML = `<span class="oh-chip ok" title="${esc(syncDetailLines.join('\n'))}">✓ ${viewerText('已同步', 'Synced')}</span>`;
     }
   }
   if (warnSlot) {
-    warnSlot.innerHTML = warns.length
+    warnSlot.innerHTML = state.view!=='matrix' && warns.length
       ? `<button type="button" class="oh-chip warn" data-open-warnings="1" title="查看 ${warns.length} 条同步与知识提醒">⚠ ${warns.length}</button>`
       : '';
   }
   if (metaSlot) {
-    const count = (DAG.attempts || []).length;
+    const count = optimizationCount(oh);
+    const controls = oh.live_candidates ? Object.entries(oh.candidates || {})
+      .filter(([id]) => controlRole(id,oh))
+      .map(([id]) => candidateVersionLabel(id, oh)) : [];
+    const labels=[snodes.length && viewerText(snodes.length+' 策略',snodes.length+' strategies'),
+      viewerText(count+' 个候选版本',count+' candidate versions'),
+      controls.length && viewerText(controls.length+' 个对照',controls.length+' controls')].filter(Boolean).join(' · ');
     const metaTip = [
-      `策略 ${snodes.length} · 候选 ${(DAG.attempts || []).length}${sruns.length ? ' · 独立任务 ' + sruns.length : ''}`,
+      `策略 ${snodes.length} · 候选 ${count}${sruns.length ? ' · 独立任务 ' + sruns.length : ''}`,
+      ...(controls.length ? [viewerText('单列对照', 'Separate controls') + ' · ' + controls.join(' / ')] : []),
       `经验记录: Hot ${hotCount} · Cooled ${cooledCount}`,
       ...syncDetailLines,
     ].join('\n');
     metaSlot.innerHTML = `
-      <span class="summary-text" style="color:var(--muted)" title="${esc(metaTip)}">${viewerText(`${snodes.length} 策略 · ${count} 候选`, `${snodes.length} strategies · ${count} candidates`)}</span>
+      <span class="summary-text" style="color:var(--muted)" title="${esc(metaTip)}">${esc(labels)}</span>
       ${proj.current_node ? `<button type="button" class="oh-chip-btn teal" data-strategy-id="${esc(proj.current_node)}" title="聚焦到当前活跃策略 ${esc(proj.current_node)}">当前策略 ${esc(proj.current_node)} ↗</button>` : ''}`;
   }
 }
@@ -364,6 +394,7 @@ function selectStrategy(nid, focus) {
   const bestBtn = document.getElementById('btn-best');
   if (bestBtn) bestBtn.classList.remove('active');
   state.selection = { kind: 'strategy', id: nid };
+  state.readerShowSource = true;
   renderAll();
   if (focus) focusCanvasTarget('strategy', nid);
 }
@@ -385,12 +416,14 @@ function selectRun(runId) {
 }
 
 function selectAttempt(id, opts) {
+  id = ohData()?.baseline_view?.aliases?.[id] || id;
   if (!id) return;
   const o = opts || {};
   if (o.switchToDag && state.view !== 'dag') switchView('dag');
   if (ohData()) {
     const ownerNid = findStrategyOwnerOfCandidate(id);
     if (ownerNid) {
+      state.readerCandidates.set(ownerNid,id);
       if (state.foldLeaves && foldableStrategyLeaves().has(ownerNid)) state.foldLeaves = false;
       if (state.collapsedStrategies && state.collapsedStrategies[ownerNid]) {
         state.collapsedStrategies[ownerNid] = false;
@@ -403,6 +436,7 @@ function selectAttempt(id, opts) {
   const bestBtn = document.getElementById('btn-best');
   if (bestBtn) bestBtn.classList.remove('active');
   state.selection = { kind: 'attempt', id };
+  state.readerShowSource = true;
   if (state.view !== 'dag') state.drawerForcedInAltView = true;
   renderDag();
   renderDrawer();
@@ -440,7 +474,7 @@ function closeDrawer() {
 }
 
 
-function switchView(v) {
+function switchView(v, trial) {
   if (v === 'profiling' && harnessTimelineData()) v = 'timeline';
   if (v === 'materials' && !hasMaterials()) {
     if (location.hash.startsWith('#materials')) history.replaceState(null, '', location.pathname + location.search);
@@ -449,6 +483,9 @@ function switchView(v) {
   if (state.view === 'materials' && v !== 'materials' && location.hash.startsWith('#materials')) {
     history.replaceState(null, '', location.pathname + location.search);
   }
+  if (v === 'matrix' && trial?.id) performanceView.follow(trial.id,trial.key);
+  else if (v === 'matrix' && state.view === 'dag' && state.selection.kind === 'attempt'
+      && typeof performanceView !== 'undefined') performanceView.follow(state.selection.id);
   state.view = v;
   renderKnowledgeColumn();
   document.getElementById('tab-materials').classList.toggle('active', v === 'materials');
@@ -498,10 +535,6 @@ function toggleRefEdges() {
   renderDag();
 }
 
-function toggleKnowledge() {
-  state.showKnowledge = !state.showKnowledge;
-  renderKnowledgeColumn();
-}
 
 function toggleLive() {
   state.liveEnabled = !state.liveEnabled;
@@ -556,19 +589,35 @@ function scheduleTransform() {
   }
 }
 
+// Continue fitting live additions until the reader explicitly pans or zooms.
+function followingLayout() {
+  const last = state.fittedTransform;
+  return state.view === 'dag' && last && last.every((v,i) => v === [state.tx,state.ty,state.scale][i]);
+}
 function fitToView() {
+  state.fullOverview = true;
+  fitGraph();
+}
+
+function fitGraph() {
   const vpEl = document.getElementById('dag-viewport');
   if (!vpEl) return;
   const vw = vpEl.clientWidth || 900;
   const vh = vpEl.clientHeight || 620;
   const b = state.bounds || { minX: 0, minY: 0, maxX: 800, maxY: 500 };
-  const padX = 56, padY = 52;
+  const padX = 56, padY = b.mainCenter != null ? 16 : 52;
+  const topInset = Math.max(0,(vpEl.querySelector('.canvas-hud')?.offsetHeight || 0) + 16 - padY);
   const gw = Math.max(1, b.maxX - b.minX);
   const gh = Math.max(1, b.maxY - b.minY);
-  const s = Math.min(1.12, Math.max(1, vw - padX * 2) / gw, Math.max(1, vh - padY * 2) / gh);
+  const bottom = b.mainCenter != null ? 56 : padY;
+  const s = Math.min(1.12, Math.max(1, vw - padX * 2) / gw, Math.max(1, vh - topInset - padY - bottom) / gh);
   state.scale = s;
   state.tx = (vw - gw * s) / 2 - b.minX * s;
-  state.ty = Math.max(32, (vh - gh * s) / 2 - b.minY * s);
+  if (b.mainCenter != null && gw * s + 2 * padX <= vw) {
+    state.tx = Math.max(padX - b.minX*s, Math.min(vw - padX - b.maxX*s, vw/2 - b.mainCenter*s));
+  }
+  state.ty = topInset + padY + (vh - topInset - padY - bottom - gh*s)/2 - b.minY*s;
+  state.fittedTransform = [state.tx,state.ty,state.scale];
   applyTransform();
 }
 
@@ -589,7 +638,8 @@ function zoomAt(clientX, clientY, factor) {
   const rect = vpEl.getBoundingClientRect();
   const mx = clientX - rect.left;
   const my = clientY - rect.top;
-  const nextScale = Math.min(2.5, Math.max(0.05, state.scale * factor));
+  const floor = Math.min(0.05, state.fittedTransform?.[2] ?? state.scale, state.scale);
+  const nextScale = Math.min(2.5, Math.max(floor, state.scale * factor));
   const worldX = (mx - state.tx) / state.scale;
   const worldY = (my - state.ty) / state.scale;
   state.scale = nextScale;
@@ -649,12 +699,7 @@ window.addEventListener('mousemove', e => {
     return;
   }
   if (state.resizingDrawer) {
-    const minW = 300;
-    const maxW = Math.min(window.innerWidth * 0.78, 1080);
-    const nextW = Math.round(Math.min(maxW, Math.max(minW, window.innerWidth - e.clientX)));
-    state.drawerWidth = nextW;
-    const drawer = document.getElementById('detail-drawer');
-    if (drawer) drawer.style.width = nextW + 'px';
+    document.getElementById('detail-drawer').style.height = (100 * (1 - e.clientY / window.innerHeight)) + 'vh';
     return;
   }
   if (!state.panCandidate) return;
@@ -754,12 +799,19 @@ bindEdgeTooltipLayer(document.getElementById('cand-edges-layer'));
 
 // Keyboard shortcuts (+ / - / 0 / Esc / Space-pan / Arrow playhead nudge)
 window.addEventListener('keydown', e => {
-  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) return;
+  if (e.key === 'Escape' && summaryBar?.showPopover && summaryBar.matches(':popover-open')) return;
+  if (e.defaultPrevented || e.target?.isContentEditable ||
+      e.target?.closest?.('input, textarea, select, [role="listbox"], [role="menu"], [aria-expanded="true"]')) return;
+  if (e.key === "Escape" && document.getElementById("code-reader")) return closeCodePanel();
+  if (state.view==='timeline' && document.querySelector('#timeline-view .traj-map') && !e.metaKey && !e.ctrlKey) {
+    if (e.key==='Escape' || e.key==='0') return trajectory.reset();
+    if (['+','=','-'].includes(e.key)) return trajectory.zoomBy(e.key==='-' ? 0.5 : 2);
+  }
   if (e.code === 'Space') { state.spaceDown = true; vp.style.cursor = 'grab'; }
   else if (e.key === 'Escape') {
     const drawerEl = document.getElementById('detail-drawer');
     const drawerOpen = Boolean(drawerEl && !drawerEl.classList.contains('hidden'));
-    if (drawerOpen) closeDrawer();
+    if (drawerOpen && !drawerEl.classList.contains('empty-deck')) closeDrawer();
     else if (state.view === 'timeline' && state.tlPlayheadMs != null) {
       state.tlPlayheadMs = null;
       updateTimelinePlayheadDom();
@@ -801,8 +853,30 @@ function bindOhActionClicks(el) {
     if (stratBtn) { selectStrategy(stratBtn.getAttribute('data-strategy-id'), true); }
   });
 }
-bindOhActionClicks(document.getElementById('oh-bar'));
 bindOhActionClicks(document.querySelector('header'));
+
+// Keep navigation centered. Move the same statistics and filters into a popover
+// when the right half of the header cannot accommodate them.
+const summaryBar = document.getElementById('oh-bar');
+const summaryToggle = document.getElementById('summary-toggle');
+function fitHeaderStats() {
+  if (!summaryBar || !summaryToggle || !summaryBar.showPopover) return;
+  const best = document.getElementById('meta-best');
+  const brand = document.querySelector('header .brand');
+  if (innerWidth <= 560 && best.parentElement !== summaryBar) summaryBar.prepend(best);
+  if (innerWidth > 560 && best.parentElement !== brand) brand.append(best);
+  if (summaryBar.matches(':popover-open')) return;
+  summaryBar.removeAttribute('popover');
+  summaryToggle.hidden = true;
+  if (innerWidth <= 680 || summaryBar.scrollWidth > summaryBar.clientWidth + 1) {
+    summaryBar.setAttribute('popover','auto');
+    summaryToggle.hidden = false;
+  }
+}
+fitHeaderStats();
+window.addEventListener('resize',fitHeaderStats);
+summaryBar.addEventListener('toggle',e=>{ if (e.newState==='closed') fitHeaderStats(); });
+new MutationObserver(fitHeaderStats).observe(document.querySelector('header'),{childList:true,subtree:true});
 document.getElementById('nodes-layer').addEventListener('click', e => {
   if (state.spaceDown) return;
   // Innermost target wins: fold toggle -> embedded candidate sub-card -> outer strategy card.
@@ -815,26 +889,17 @@ document.getElementById('nodes-layer').addEventListener('click', e => {
     }
     return;
   }
+  // Selection rebuilds the cards, so the browser may drop dblclick after click #2.
   const candCard = e.target.closest('[data-attempt-id]');
   if (candCard) {
-    selectAttempt(candCard.getAttribute('data-attempt-id'));
+    const id = candCard.dataset.attemptId;
+    selectAttempt(id, {focus: e.detail === 2 && selectedAttemptId() === id});
     return;
   }
   const stratCard = e.target.closest('[data-strategy-id]');
   if (stratCard) {
-    selectStrategy(stratCard.getAttribute('data-strategy-id'), Boolean(e.target.closest('.strategy-title-button')));
-  }
-});
-document.getElementById('nodes-layer').addEventListener('dblclick', e => {
-  if (e.target.closest('[data-expand-strategy]')) return;
-  const candCard = e.target.closest('[data-attempt-id]');
-  if (candCard) {
-    selectAttempt(candCard.getAttribute('data-attempt-id'), { focus: true });
-    return;
-  }
-  const stratCard = e.target.closest('[data-strategy-id]');
-  if (stratCard) {
-    selectStrategy(stratCard.getAttribute('data-strategy-id'), true);
+    const id = stratCard.dataset.strategyId;
+    selectStrategy(id, e.detail === 2 && selectedStrategyId() === id);
   }
 });
 document.getElementById('drawer-body').addEventListener('click', e => {
@@ -849,9 +914,16 @@ document.getElementById('drawer-body').addEventListener('click', e => {
     selectStrategy(stratJump.getAttribute('data-strategy-id'), true);
     return;
   }
+  const roof=e.target.closest('[data-open-roofline]');
+  if(roof) {
+    performanceView.open('roof',null,{id:roof.dataset.openRoofline,key:roof.dataset.measurementKey});
+    document.getElementById('matrix-view').scrollTop=0;
+    return;
+  }
   const mxJump = e.target.closest('[data-open-matrix-group]');
   if (mxJump) {
     const gid = mxJump.getAttribute('data-open-matrix-group');
+    performanceView.reset();
     switchView('matrix');
     const grpEl = gid ? document.getElementById('mx-group-' + gid) : null;
     if (grpEl && typeof grpEl.scrollIntoView === 'function') grpEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -914,7 +986,7 @@ tlViewEl.addEventListener('click', e => {
   if (jump) selectAttempt(jump.dataset.jumpAttempt, { switchToDag: true, focus: true });
 });
 tlViewEl.addEventListener('mousedown', e => {
-  if (e.target.closest('.tl-toolbar, .tl-bottom')) return;
+  if (e.target.closest('.tl-toolbar, .tl-bottom, .tool-clocks')) return;
   const scroller = tlViewEl.querySelector('.tl-scroll');
   if (!scroller) return;
   if (e.button === 1 || (e.button === 0 && state.spaceDown)) {
@@ -936,6 +1008,16 @@ tlViewEl.addEventListener('mousedown', e => {
   }
 });
 tlViewEl.addEventListener('click', e => {
+  const clock = e.target.closest('.tool-clock');
+  if (clock) {
+    const bar = e.target.closest('.source-codex');
+    if (bar) {
+      clock.querySelector('.active-tool')?.classList.remove('active-tool');
+      bar.classList.add('active-tool');
+      clock.querySelector('output').textContent = [bar.dataset.tlHead,bar.dataset.tlBody].join('  ·  ');
+    }
+    return;
+  }
   const clearPhBtn = e.target.closest('[data-tl-clear-playhead]');
   if (clearPhBtn) {
     state.tlPlayheadMs = null;
@@ -973,7 +1055,7 @@ tlViewEl.addEventListener('click', e => {
   }
   const stratHit = e.target.closest('[data-strategy-id]');
   if (stratHit) {
-    selectStrategy(stratHit.getAttribute('data-strategy-id'));
+    selectStrategy(stratHit.getAttribute('data-strategy-id'), Boolean(stratHit.closest('.kb-activity')));
     return;
   }
   const runHit = e.target.closest('[data-run-id]');
@@ -1000,7 +1082,7 @@ tlViewEl.addEventListener('dblclick', e => {
   }
 });
 tlViewEl.addEventListener('mousemove', e => {
-  if (e.target.closest('.tl-lane') || e.target.closest('.tl-ruler-track')) {
+  if (!e.target.closest('.tool-clocks') && e.target.closest('.tl-lane, .tl-ruler-track')) {
     updateTimelineHoverDom(e.clientX);
   } else {
     updateTimelineHoverDom(null);
@@ -1035,7 +1117,7 @@ tlViewEl.addEventListener('mouseleave', () => {
 // the active playhead cross-section line (or cursor if no playhead is placed yet).
 tlViewEl.addEventListener('wheel', e => {
   if (!e.ctrlKey && !e.metaKey) return;
-  if (e.target.closest('.tl-bottom')) return;
+  if (e.target.closest('.tl-bottom, .tool-clocks')) return;
   const scroller = tlViewEl.querySelector('.tl-scroll');
   if (!scroller || !state.tlAxis) return;
   e.preventDefault();
@@ -1078,10 +1160,14 @@ document.getElementById('profiling-view').addEventListener('click', e => {
 });
 const mxViewEl = document.getElementById('matrix-view');
 if (mxViewEl) {
+  if (typeof performanceView !== 'undefined') performanceView.bind(mxViewEl);
   mxViewEl.addEventListener('click', e => {
     const jump = e.target.closest('[data-jump-attempt]');
     if (jump) {
-      selectAttempt(jump.getAttribute('data-jump-attempt'), { switchToDag: true, focus: true });
+      const {jumpAttempt:id,measurementKey:key}=jump.dataset;
+      if (key) measurementChoices.set(id,key);
+      else measurementChoices.delete(id);
+      selectAttempt(id, { switchToDag: true, focus: true });
     }
   });
 }
@@ -1105,7 +1191,7 @@ function renderAll() {
   if (state.view === 'materials' && !hasMaterials()) switchView('dag');
   if (state.view === 'materials') renderMaterials();
   renderHeader();
-  renderDag();
+  if(state.view!=='matrix') renderDag();
   renderDrawer();
   if (state.view === 'timeline') renderTimeline();
   if (state.view === 'profiling') renderProfiling();
@@ -1167,12 +1253,9 @@ updateViewerLanguage();
 renderAll();
 routeMaterials();
 function initialViewport() {
-  fitToView();
-  if (state.scale >= 0.55) return;
+  fitGraph();
+  if (ohData() || state.scale >= 0.55) return;
   if (state.selection.kind === 'attempt') focusAttempt(state.selection.id);
-  else if (ohData() && (DAG.selected_attempt_id || DAG.best_attempt_id)) {
-    selectAttempt(DAG.selected_attempt_id || DAG.best_attempt_id, {focus: true});
-  }
 }
 initialViewport();
 if (typeof requestAnimationFrame === 'function') {
@@ -1180,12 +1263,19 @@ if (typeof requestAnimationFrame === 'function') {
 }
 
 if (LIVE_API) {
-  let polling = false;
+  let polling = false, validator = null;
   async function pollPreview() {
     if (!state.liveEnabled || polling) return;
     polling = true;
     try {
-      const res = await fetch(LIVE_API, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      const headers = validator ? {'If-None-Match':validator} : {};
+      const res = await fetch(LIVE_API, { cache: 'no-store', headers, signal: AbortSignal.timeout(8000) });
+      if (res.status === 304 && validator) {
+        state.liveDisconnected = false;
+        refreshLivePhases(DAG);
+        return;
+      }
+      validator = null;
       if (!res.ok) {
         state.liveDisconnected = false;
         DAG.preview_health = {state: 'unavailable', error: '预览服务返回 HTTP ' + res.status};
@@ -1198,17 +1288,35 @@ if (LIVE_API) {
       const sig = fresh.meta?.operator_harness_sig;
       const ohChanged = sig ? sig !== DAG.meta?.operator_harness_sig
         : JSON.stringify(fresh.operator_harness || null) !== JSON.stringify(DAG.operator_harness || null);
-      const redraw = fresh.event_count !== DAG.event_count || ohChanged || fresh.status !== DAG.status
+      const codeChanged = fresh.attempts.some(a => a.code_changes?.token &&
+        !loadedCode.has(a.code_changes.token) && DAG.attempts.find(old=>old.id===a.id)?.code_changes?.token !== a.code_changes.token);
+      const redraw = fresh.event_count !== DAG.event_count || ohChanged || codeChanged || fresh.status !== DAG.status
         || JSON.stringify(fresh.active_runs) !== JSON.stringify(DAG.active_runs)
         || JSON.stringify(fresh.preview_health) !== JSON.stringify(DAG.preview_health);
+      validator = res.headers.get('ETag');
       DAG = fresh;
       if (redraw) {
+        const follow = followingLayout();
+        const anchor = !follow && visibleSelectionAnchor();
+        const drawer = document.getElementById('drawer-body');
+        const expanded = drawer.querySelector('details[data-snapshot-files][open]')?.dataset.snapshotFiles;
+        const top = drawer.scrollTop;
         reconcileSelectionAfterRefresh();
         renderAll();
+        if (expanded) {
+          const files = drawer.querySelector('details[data-snapshot-files]');
+          if (files?.dataset.snapshotFiles === expanded) {
+            files.open = true;
+            drawer.scrollTop = top;
+          }
+        }
+        if (follow) adaptViewport();
+        else if (anchor) restoreSelectionAnchor(anchor);
       } else {
         refreshLivePhases(fresh);
       }
     } catch (_) {
+      validator = null;
       state.liveDisconnected = true;
       refreshLivePhases(DAG);
     } finally {
@@ -1240,3 +1348,270 @@ function toggleViewerTheme() {
   updateThemeButton();
 }
 if (location.hash === '#timeline') switchView('timeline');
+function openPerformance() {
+  const data=ohData()?.tilelang_measurements;
+  const modeled=data && performanceView.observations(data).some(item=>
+    item.response?.ok!==false && item.response?.result);
+  performanceView.open(modeled?'roof':'matrix');
+  document.getElementById('matrix-view').scrollTop=0;
+}
+function routePerformance() {
+  const path=location.hash.match(/^#performance(?:\/(matrix|trend|roof|resources|latency)(?:\/(kernel))?)?$/);
+  const data=ohData()?.tilelang_measurements;
+  if (!data) return;
+  const standalone=!data.rows?.length && data.rooflines?.length && !ohData()?.comparison_groups?.length;
+  if(standalone && !LIVE_API && !DAG.attempts?.length && !harnessTimelineData() && !hasMaterials()) {
+    document.body.classList.add('rf-standalone');
+  }
+  if (path?.[1]) performanceView.open(!LIVE_API && path[1]==='latency'?'roof':path[1],path[2]);
+  else if (path) openPerformance();
+  else if(!location.hash && (data.rows?.length || data.rooflines?.length)) openPerformance();
+}
+window.addEventListener('hashchange', routePerformance);
+routePerformance();
+
+function selectedCanvasCard() {
+  const vp = document.getElementById('dag-viewport');
+  return vp.querySelector('.cand-subcard.selected') ||
+    vp.querySelector('.node-card.selected-strategy, .node-card.selected');
+}
+
+// A manual zoom opts out of fitting, not out of keeping a visible selection
+// stationary when new branches change the layout. Respect a pan away from it.
+function visibleSelectionAnchor() {
+  if (state.view !== 'dag' || !state.selection.kind || state.dragging || state.panCandidate) return null;
+  if (_transformRafId) applyTransform();
+  const card = selectedCanvasCard();
+  if (!card) return null;
+  const r = card.getBoundingClientRect();
+  const v = document.getElementById('dag-viewport').getBoundingClientRect();
+  if (r.right <= v.left || r.left >= v.right || r.bottom <= v.top || r.top >= v.bottom) return null;
+  return {id:state.selection.id, x:r.left+r.width/2, y:r.top+r.height/2};
+}
+
+function restoreSelectionAnchor(anchor) {
+  const card = selectedCanvasCard();
+  if (!card || state.selection.id !== anchor.id) return;
+  const r = card.getBoundingClientRect();
+  const dx = anchor.x - (r.left+r.width/2);
+  const dy = anchor.y - (r.top+r.height/2);
+  if (Math.abs(dx)<0.5 && Math.abs(dy)<0.5) return;
+  state.tx += dx;
+  state.ty += dy;
+  applyTransform();
+  revealSelectedCard();
+}
+
+// A bottom inspector reserves its own space. Move only as far as necessary.
+function revealSelectedCard() {
+  if (state.view !== 'dag') return;
+  const box = document.getElementById('dag-viewport').getBoundingClientRect();
+  const card = selectedCanvasCard();
+  if (!card || !box.height) return;
+  const follow = followingLayout();
+  const r = card.getBoundingClientRect();
+  const shift = (a,b,lo,hi) => a < lo || b-a > hi-lo ? lo-a : Math.min(0,hi-b);
+  state.tx += shift(r.left,r.right,box.left+12,box.right-12);
+  state.ty += shift(r.top,r.bottom,box.top+(document.querySelector('.canvas-hud')?.offsetHeight || 0)+16,box.bottom-44);
+  // An automatic nudge is not a manual pan. Keep following on deselection.
+  if (follow) state.fittedTransform = [state.tx,state.ty,state.scale];
+  applyTransform();
+}
+const deck = document.getElementById('drawer-body');
+function slideDeck(dir) {
+  deck.scrollBy({left:dir*((deck.firstElementChild?.offsetWidth || 320)+10),behavior:'smooth'});
+}
+let deckKey;
+new MutationObserver(() => {
+  const key = JSON.stringify([state.selection,state.drawerTab]);
+  if (key !== deckKey) {
+    deck.scrollLeft = 0;
+    deckKey = key;
+    requestAnimationFrame(revealSelectedCard);
+  }
+}).observe(deck,{childList:true});
+function adaptViewport() {
+  if (followingLayout() && (!state.selection.kind || state.fullOverview)) fitGraph();
+  else revealSelectedCard();
+}
+new ResizeObserver(adaptViewport).observe(document.getElementById('dag-viewport'));
+const split = document.getElementById('kb-grip');
+function sizeKnowledge(width) {
+  kbColumn.style.flexBasis = Math.max(128,Math.min(innerWidth*.46,width))+'px';
+}
+split.onpointerdown = e => split.setPointerCapture(e.pointerId);
+split.onpointermove = e => { if(split.hasPointerCapture(e.pointerId)) sizeKnowledge(e.clientX); };
+split.onkeydown = e => {
+  if (['ArrowLeft','ArrowRight'].includes(e.key)) sizeKnowledge(kbColumn.offsetWidth + (e.key==='ArrowRight'?24:-24));
+};
+
+// A drag locks to its initial axis. Leave taps, links, text editors and native
+// touch/trackpad scrolling alone. Shift-drag still selects text in a card.
+let deckDrag;
+deck.addEventListener('pointerdown', e => {
+  if (e.button || e.shiftKey || e.pointerType === 'touch' ||
+      e.target.closest('a,button,input,textarea,summary,select,[contenteditable]')) return;
+  const card = e.target.closest('#drawer-body > *');
+  if (!card) return;
+  deckDrag = {id:e.pointerId, x:e.clientX, y:e.clientY, left:deck.scrollLeft, top:card.scrollTop, card};
+});
+window.addEventListener('pointermove', e => {
+  const drag = deckDrag;
+  if (!drag || drag.id !== e.pointerId) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (!drag.axis) {
+    if (Math.max(Math.abs(dx),Math.abs(dy)) < 5) return;
+    drag.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
+    deck.setPointerCapture(drag.id);
+    deck.classList.add('dragging');
+    window.getSelection()?.removeAllRanges();
+  }
+  if (drag.axis === 'x') deck.scrollLeft = drag.left - dx;
+  else drag.card.scrollTop = drag.top - dy;
+});
+function endDeckDrag(e) {
+  if (deckDrag?.id !== e.pointerId) return;
+  deckDrag = null;
+  deck.classList.remove('dragging');
+}
+for (const type of ['pointerup','pointercancel','lostpointercapture']) window.addEventListener(type,endDeckDrag);
+
+function toggleCodePanel() {
+  if (state.readerOpen) return closeCodePanel();
+  state.readerOpen = true;
+  syncCodePanel();
+}
+function closeCodePanel() {
+  state.readerOpen = false;
+  syncCodePanel();
+}
+function syncCodePanel() {
+  const panel = document.getElementById('code-reader');
+  const active = state.readerOpen && state.view === 'dag';
+  const button = document.getElementById('btn-reader');
+  button?.classList.toggle('active', active);
+  button?.setAttribute('aria-pressed', String(active));
+  if (!active) return panel?.remove();
+
+  const {kind,id} = state.selection;
+  const oh = ohData();
+  let cid = kind === 'attempt' ? id : null;
+  if (kind === 'strategy') {
+    const ids = oh?.strategy_nodes?.find(n => n.id === id)?.candidate_ids || [];
+    const previous = state.readerCandidates.get(id);
+    const number = c => oh?.candidates?.[c]?.version_number || 0;
+    cid = ids.includes(previous) ? previous : ids.reduce((a,b)=>number(a)>number(b)?a:b,null);
+  }
+  const att = DAG.attempts.find(a => a.id === cid);
+  const files = comparisonFiles(att,oh);
+  const reference = effectiveCodeBase(att,oh);
+  const same = !state.readerShowSource && panel?.cid === cid && panel?.owner === JSON.stringify(state.selection);
+  state.readerShowSource = false;
+  panel?.classList.toggle('idle-reader', !!oh && !kind);
+  if (same && panel && panel.record === att?.code_changes && panel.compared === comparisonBase(cid) && panel.reference === reference && panel.baseRecord === reference?.code_changes && state.language === panel.language) return;
+  const preferred = state.readerFiles.get(cid);
+  const file = files.find(f=>f.path===preferred && (f.content != null || (same && panel.mode==="diff" && f.diff))) ||
+    files.find(f=>f.content != null && f.status!=='git_diff') || files[0];
+  showCode(att,file,same ? panel.mode : 'source');
+}
+
+function showCode(att, file, mode) {
+  let panel = document.getElementById('code-reader');
+  if (!panel) {
+    panel = document.createElement('aside');
+    panel.id = 'code-reader';
+    document.getElementById('viewer-workspace').append(panel);
+  }
+  const files = comparisonFiles(att,ohData());
+  panel.classList.toggle('idle-reader', !!ohData() && !state.selection.kind);
+  const i = files.indexOf(file);
+  const actions = file ? codeActions(att,i) : '';
+  if (file && !actions.includes(`data-kind="${mode}"`)) mode = mode === 'source' ? 'diff' : 'source';
+  const reference = effectiveCodeBase(att,ohData());
+  // Live updates replace attempt objects. Keep the position through a pending snapshot.
+  const previous = panel.querySelector('.diff-pre');
+  if (panel.cid !== att?.id || panel.reference?.id !== reference?.id || panel.mode !== mode ||
+      (file && panel.path !== file.path)) {
+    panel.position = null;
+  } else if (previous) {
+    panel.position = {top:previous.scrollTop, left:previous.scrollLeft};
+  }
+  const path = file?.path ?? (panel.position ? panel.path : undefined);
+  Object.assign(panel,{compared:comparisonBase(att?.id),reference,baseRecord:reference?.code_changes,cid:att?.id, path, mode, record:att?.code_changes, language:state.language,
+    owner:JSON.stringify(state.selection)});
+  if (file) state.readerFiles.set(att.id,file.path);
+  const oh = ohData();
+  const base = file?.base_attempt_id || att?.code_changes?.base_attempt_id;
+  const title = att ? (mode === 'diff' && base ? candidateVersionLabel(base,oh) + ' → ' : '') +
+    candidateVersionLabel(att.id,oh) : viewerText('代码栏','Code');
+  const loading = comparisonLoading(att,oh);
+  const empty = loading ? viewerText('正在加载源码…','Loading source…') : att ? viewerText('无可读的源码快照','No readable source snapshot') :
+    state.selection.kind === 'strategy' ? viewerText('该策略暂无候选','No candidate yet') :
+    viewerText('选择策略或候选查看源码','Select a strategy or candidate');
+  panel.innerHTML = `<div class="code-grip" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${viewerText('调整代码栏宽度','Resize code panel')}"></div>
+    <div class="reader-bar"><b title="${esc(title)}">${esc(title)}</b>${comparisonPicker(att?.id,oh)}${actions}<button data-dismiss title="Esc" aria-label="${viewerText('关闭','Close')}">✕</button></div>
+    ${file ? `<div class="reader-bar"><select aria-label="${viewerText('选择文件','Choose file')}">
+      ${files.map((f,j)=>`<option value="${j}" ${i===j?'selected':''}>${esc(f.path)}</option>`).join('')}
+    </select><small>${i+1} / ${files.length}</small></div>
+    <div class="diff-pre"></div>` : `<div class="reader-empty">${empty}</div>`}`;
+  panel.querySelector('[data-dismiss]').onclick = closeCodePanel;
+  if (file) {
+    panel.querySelector(`[data-kind="${mode}"]`)?.classList.add('active');
+    panel.querySelector('select:not([data-compare])').onchange = e => showCode(att,files[Number(e.target.value)],mode);
+    if (actions) {
+      const host = panel.querySelector('.diff-pre');
+      const entry = baselineEntry(att.id,oh);
+      const line = mode==='source' && entry?.source===file.path ? entry?.line : null;
+      renderCodeLines(host,file,mode,panel.position?.top,Number.isInteger(line) ? line : null);
+      host.scrollLeft = panel.position?.left || 0;
+    }
+    else panel.querySelector('.diff-pre').textContent = viewerText('缺少可对比的快照','Snapshot unavailable');
+  }
+  const grip = panel.querySelector('.code-grip');
+  const size = width => document.body.style.setProperty('--reader-width',Math.min(innerWidth*.85,Math.max(280,width))+'px');
+  grip.onpointerdown = e => { e.preventDefault(); grip.setPointerCapture(e.pointerId); };
+  grip.onpointermove = e => { if (grip.hasPointerCapture(e.pointerId)) size(innerWidth-e.clientX); };
+  grip.onkeydown = e => {
+    if (['ArrowLeft','ArrowRight'].includes(e.key)) {
+      e.stopPropagation();
+      size(panel.offsetWidth + (e.key==='ArrowLeft' ? 32 : -32));
+    }
+  };
+}
+document.addEventListener('click', e => {
+  const button = e.target.closest('[data-open-code]');
+  if (!button) return;
+  const att = DAG.attempts.find(a => a.id === button.dataset.openCode);
+  const file = comparisonFiles(att,ohData())[Number(button.dataset.fileIndex)];
+  if (!file) return;
+  const owner = findStrategyOwnerOfCandidate(att.id);
+  if (owner) state.readerCandidates.set(owner,att.id);
+  if (state.view !== 'dag') selectAttempt(att.id,{switchToDag:true});
+  if (!state.readerOpen) toggleCodePanel();
+  showCode(att,file,button.dataset.kind);
+});
+
+document.addEventListener('change', e => {
+  const measurement = e.target.closest('select[data-measurement]');
+  if (measurement) {
+    const id = measurement.dataset.measurement;
+    if (measurement.value) measurementChoices.set(id,measurement.value);
+    else measurementChoices.delete(id);
+    const left = deck.scrollLeft;
+    renderDrawer();
+    deck.scrollLeft = left;
+    deck.querySelector('select[data-measurement]')?.focus({preventScroll:true});
+    return;
+  }
+  const picker = e.target.closest('select[data-compare]');
+  if (!picker) return;
+  const id = picker.dataset.compare;
+  if (picker.value) comparisonChoices.set(id,picker.value);
+  else comparisonChoices.delete(id);
+  const inReader = !!picker.closest('#code-reader');
+  const left = deck.scrollLeft;
+  renderDrawer();
+  deck.scrollLeft = left;
+  const container = inReader ? document.getElementById('code-reader') : deck;
+  container?.querySelector('select[data-compare]')?.focus({preventScroll:true});
+});

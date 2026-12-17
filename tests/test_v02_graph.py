@@ -604,3 +604,40 @@ def test_evidence_quality_ranking_accuracy_quality_blocked_prereqs_and_validatio
         store.update_attempt("A1", evidence_quality="unknown_mode")
 
 
+
+
+def test_native_source_artifacts_resolve_by_digest_and_exact_path(tmp_path):
+    import json
+
+    store = _new_trace(tmp_path)
+    candidates = {}
+    for aid, files in [
+        ("A1", {"a/x.py": "one", "b/x.py": "one", "old.py": "deleted"}),
+        ("A2", {"a/x.py": "two", "b/x.py": "one", "new.py": "new"}),
+    ]:
+        store.add_attempt(aid, attempt_id=aid, capture_git=False,
+                          relations=[("A1", "code_from", None)] if aid == "A2" else [])
+        artifacts, identity = [], {}
+        for path, text in files.items():
+            blob = tmp_path / text
+            blob.write_text(text)
+            artifact = store.reference_artifact(str(blob), kind="source", copy_if_small=True)
+            identity[path] = artifact["sha256"]
+            artifacts.append(artifact)
+        candidates[aid] = dict(source_identity=identity)
+        store.add_evidence(aid, attempt_id=aid, artifacts=artifacts)
+    meta = store.load_meta()
+    meta["operator_harness"] = dict(candidates=candidates)
+    store.meta_path.write_text(json.dumps(meta))
+
+    def changes():
+        att = next(a for a in build_dag(store)["attempts"] if a["id"] == "A2")
+        return {f["path"]: f for f in att["code_changes"]["files"]}
+
+    files = changes()
+    assert files["b/x.py"]["status"] == "unchanged"
+    assert "-one\n+two" in files["a/x.py"]["diff"]
+    assert "-deleted" in files["old.py"]["diff"]
+    assert "+new" in files["new.py"]["diff"]
+    (store.artifacts_dir / files["a/x.py"]["snapshot"]).write_text("altered")
+    assert "a/x.py" not in changes()

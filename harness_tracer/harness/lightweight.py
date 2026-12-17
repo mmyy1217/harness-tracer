@@ -50,6 +50,7 @@ def project_candidates(project, tree, store):
             arts.append(dict(art, source_path=art["path"], path=name))
         artifacts[cid] = arts
         view[cid] = dict(candidate, candidate_id=cid, source=list(files), source_identity=candidate["files"], source_gaps=source_gaps,
+                         source_snapshots={a["sha256"]: a["snapshot"] for a in arts if a.get("snapshot")},
                          description=candidate.get("summary") or candidate["title"],
                          assignments=assignments, bench_results=[])
     for cid, item in view.items():
