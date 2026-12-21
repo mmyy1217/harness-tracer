@@ -1,7 +1,7 @@
 /* Read-only performance projections of the in-memory report. */
 const performanceView = (function performanceModule(){
   const tr = viewerText;
-  const defaults = {view:'matrix',matrixOrder:'newest',group:'',shape:'',version:'',metric:'ratio',cohort:'',trials:null};
+  const defaults = {view:'matrix',plot:'latency',partial:false,matrixOrder:'newest',group:'',shape:'',version:'',metric:'ratio',cohort:'',trials:null};
   const ui = {...defaults};
   const reset = () => { Object.assign(ui, defaults); rooflineView.reset(); };
   const positive = n => Number.isFinite(n) && n>0;
@@ -85,8 +85,8 @@ const performanceView = (function performanceModule(){
     const group=measurementGroup(key);
     return !!trials && (!key || (group ? [...group].every(k=>trials.has(k)) : trials.has(key)));
   }
-  // Keep the global plot on one frozen exam. A partial, failed or A/A
-  // evaluation stays in the trace but cannot contribute a point or median.
+  // Partial trials are isolated by measurementClass in rooflineData.models.
+  // Never fill missing shapes from another evaluation or accept a control arm.
   function render(data,oh) {
     const rows=data.rows || [], items=observations(data);
     const generation=data.highlight?.generation || rows.find(r=>r.evaluation_kind==='freeze' && r.ok)?.generation;
@@ -107,17 +107,114 @@ const performanceView = (function performanceModule(){
       coverage.get(item.row).add(item.name);
     }
     const ready=selected.filter(i=>coverage.has(i.row) && (!i.row || required.every(n=>coverage.get(i.row).has(n))));
+    for(const item of items) {
+      const r=item.row;
+      if(!r || allowed.has(r) || (generation && r.generation!==generation) ||
+          r.terminal===false || controlRole(r.candidate_id,oh,r) ||
+          measurementClass(r,required)!=='probe' || !validMeasuredCase(r,item.name) ||
+          (required.length && !required.includes(item.name)) ||
+          item.response?.ok===false || !item.response?.result) continue;
+      ready.push(item);
+    }
     if(ready.length) {
       ui.view='roof';
       return rooflineView.render(ready,oh,null);
     }
     ui.view='matrix';
-    if(!complete.length) return blank(tr('暂无完整评测','No completed evaluations'));
-    return select('matrixOrder',tr('排序','Sort'),[['newest',tr('从新到旧','Newest first')],['fastest',tr('性能从高到低','Fastest first')]])+
-      renderLiveMeasurements({...data,rows:complete},oh,ui.matrixOrder);
+    return renderLiveMeasurements(data,oh,complete,required,generation);
+  }
+  // Latency and target coverage do not require a hardware cost model.
+  function renderLiveMeasurements(data,oh,complete,required,generation) {
+    const reference=complete.find(r=>r.evaluation_kind==='freeze');
+    const compatible=r=>!reference || ['generation','device','timing_mode','target','environment_id','objective']
+      .every(k=>r[k]===reference[k]);
+    const partial=data.rows.filter(r=>isProbe(r) && compatible(r) && (!generation || r.generation===generation)
+      && r.ok && r.terminal!==false && !comparisonConflict(r) && !controlRole(r.candidate_id,oh,r)
+      && Object.keys(r.cases||{}).some(n=>validMeasuredCase(r,n)));
+    const rows=complete.filter(compatible);
+    if(ui.partial) rows.push(...partial);
+    const names=required.length?required:[...new Set(rows.flatMap(r=>Object.keys(r.cases||{})))];
+    const versions=rows.map(row=>{
+      const base=row.evaluation_kind==='freeze';
+      const id=row.candidate_id;
+      const num=oh.candidates?.[id]?.version_number;
+      const label=base?'C0':Number.isInteger(num)?'C'+num:candidateVersionLabel(id,oh,row.run,row.evaluation_kind,row);
+      const values=names.map(n=>{
+        const c=row.cases?.[n];
+        if(!c || !validMeasuredCase(row,n) || (reference?.case_keys?.[n] && row.case_keys?.[n]!==reference.case_keys[n])) return null;
+        const ms=sampleMedian(base?c.samples_ms:c.candidate_ms) ?? c.median_ms;
+        if(!positive(ms)) return null;
+        return {us:ms*1000,ratio:!base && positive(c.ratio)?c.ratio:null};
+      });
+      const score=row.official_comparison && !isProbe(row) && values.length && values.every(v=>v?.ratio)
+        ? Math.exp(values.reduce((s,v)=>s+Math.log(v.ratio),0)/values.length):null;
+      return {row,base,id,label,values,score,time:Date.parse(row.recorded_at||row.started_at)||0};
+    }).filter(v=>v.values.some(Boolean)).sort((a,b)=>a.time-b.time);
+    const history=ui.plot==='history';
+    const toggle=(k,label,on)=>`<button data-timing="${k}" aria-pressed="${on}">${label}</button>`;
+    const tools=`<div class="pa-tools"><div class="pa-toggle">
+      ${toggle('latency',tr('延迟与达成率','Latency & attainment'),!history)}
+      ${toggle('history',tr('版本演进','Version history'),history)}</div>
+      ${partial.length?toggle('partial',tr('含局部试验','Include partial trials')+' · '+partial.length,!!ui.partial):''}
+      <small>${tr('暂无 Roofline 模型','No Roofline model')}</small></div>`;
+    if(!versions.length) return tools+blank(tr('暂无完整评测','No completed evaluations'));
+    const title=v=>esc([v.row.run,v.row.evaluation_id].filter(Boolean).join(' · '));
+    const charts=names.map((name,i)=>{
+      const limit=reference?.case_settings?.[name]?.max_ms ?? versions[0].row.case_settings?.[name]?.max_ms;
+      const target=positive(limit)?limit*1000:null;
+      const points=versions.filter(v=>v.values[i]);
+      const max=points.reduce((m,v)=>Math.max(m,v.values[i].us),target||0);
+      if(!max) return '';
+      const mark=target?`<i class="lt-goal" style="left:${100*target/max}%"></i>`:'';
+      const bars=points.map(v=>{
+        const us=v.values[i].us;
+        return `<div class="lt-row" title="${title(v)}"><b>${esc(v.label)}</b>
+          <div class="lt-track"><div style="width:${100*us/max}%;background:var(--pa-${i%8})"></div>${mark}</div>
+          <strong>${us.toFixed(2)} μs</strong><span>${target?(100*target/us).toFixed(1)+'%':''}</span></div>`;
+      }).join('');
+      const line=()=>{
+        const w=Math.max(340,versions.length*76),step=w/versions.length;
+        const y=us=>143-115*us/max;
+        let last=null;
+        const dots=versions.map((v,k)=>{
+          const x=step*(k+.5),p=v.values[i];
+          if(!p){last=null;return '';}
+          const cy=y(p.us);
+          const segment=last?`<line x1="${last.x}" y1="${last.cy}" x2="${x}" y2="${cy}" stroke-dasharray="4 3" stroke="currentColor"/>`:'';
+          last={x,cy};
+          return `${segment}<g><title>${title(v)}</title><circle cx="${x}" cy="${cy}" r="4" fill="currentColor"/>
+            <text x="${x}" y="${cy-11}">${p.us.toFixed(2)}</text><text x="${x}" y="164">${esc(v.label)}</text></g>`;
+        }).join('');
+        return `<svg width="${w}" style="min-width:100%;color:var(--pa-${i%8})" height="175" viewBox="0 0 ${w} 175" preserveAspectRatio="xMidYMid meet">
+          ${target?`<path stroke="var(--pa-2)" d="M0 ${y(target)}h${w}"/>`:''}${dots}</svg>`;
+      };
+      return `<section><header>${esc(name)} · μs <small>${target?tr('目标 ','Target ')+target.toFixed(2):''}</small></header>
+        <div class="lt-scroll">${history?line():bars}</div></section>`;
+    }).join('');
+    const ordered=[...versions].reverse();
+    if(ui.matrixOrder==='fastest') ordered.sort((a,b)=>(a.score??Infinity)-(b.score??Infinity));
+    const cell=p=>!p?'<td>—</td>':`<td>${p.us.toFixed(2)}
+      ${p.ratio?`<b class="${p.ratio<1?'lt-up':p.ratio>1?'lt-down':''}" title="${tr('配对加速比','Paired speedup')}">${(1/p.ratio).toFixed(4)}×</b>`:''}</td>`;
+    const rowsHtml=ordered.map(v=>`<tr><th><button class="mx-version-link" data-jump-attempt="${esc(v.id)}"
+      data-measurement-key="${esc(measurementKey(v.row))}" title="${title(v)}">${esc(v.label)}</button>
+      <small>${esc(v.row.run||'')}${isProbe(v.row)?tr(' · 局部',' · partial'):''}</small></th>
+      ${v.values.map(cell).join('')}<td>${v.base?tr('基线','Baseline'):v.score?(1/v.score).toFixed(4)+'×':'—'}</td></tr>`).join('');
+    const details=`<div class="pa-tools">
+      ${select('matrixOrder',tr('排序','Sort'),[['newest',tr('从新到旧','Newest first')],['fastest',tr('加速比从高到低','Speedup')]])}
+      <small>${tr('达成率 = 目标 / 实测 · 加速比 = 配对耗时比的倒数 · 综合取几何平均','Attainment = target / measured · Speedup = inverse paired ratio · Overall = geometric mean')}</small></div>
+      <div class="mx-scroll"><table class="mx-table lt-table"><thead><tr><th>${tr('版本','Version')}</th>
+      ${names.map(n=>'<th>'+esc(n)+' · μs</th>').join('')}<th>${tr('综合加速比','Overall speedup')}</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+    return tools+`<div class="lt-charts">${charts}</div><div class="rf-root rf-results">${hardwareView.section(oh,details)}</div>`;
   }
   function bind(el) {
     rooflineView.bind(el);
+    el.addEventListener('click',event=>{
+      const action=event.target.closest('[data-timing]')?.dataset.timing;
+      if(!action) return;
+      if(action==='partial') ui.partial=!ui.partial;
+      else ui.plot=action;
+      renderMatrix();
+    });
     el.addEventListener('change',event=>{
       if(event.target.dataset.pa==='matrixOrder') {
         ui.matrixOrder=event.target.value;
@@ -131,9 +228,10 @@ const performanceView = (function performanceModule(){
   function open(view,scope,trial) {
     if (!['matrix','trend','roof','resources','latency'].includes(view)) return;
     reset();
+    if(view==='trend') ui.plot='history';
     const budget=view==='resources';
     ui.view='roof';
-    if (budget) rooflineView.showBudget();
+
     if(view==='trend' || view==='latency') rooflineView.showPlot(view==='trend'?'history':'latency');
     if(view==='roof' && scope==='kernel') rooflineView.showKernel();
     switchView('matrix',trial);
@@ -150,62 +248,3 @@ const performanceView = (function performanceModule(){
   return {render,bind,reset,follow,open,showGroups:()=>ui.view==='matrix',observations,resources,aggregate,hasModel};
 
 })();
-
-function renderLiveMeasurements(data,oh,order='newest') {
-  const tr=viewerText, rank=data.highlight, rows=data.rows || [];
-  const scores=new Map((rank?.aggregation==='geomean_of_case_medians' ? rank.standings || [] : [])
-    .map(entry=>[entry.candidate_id,entry]));
-  const time=r=>Date.parse(r.recorded_at || r.started_at || r.observed_at) || 0;
-  const byVersion=new Map();
-  for(const r of rows) {
-    const id=r.candidate_id;
-    if(!id || controlRole(id,oh,r)==='aa' || r.experiment_role==='diagnostic') continue;
-    if(!byVersion.has(id)) byVersion.set(id,[]);
-    byVersion.get(id).push(r);
-  }
-  if(!byVersion.size) return '';
-  const versions=Array.from(byVersion,([id,runs])=>{
-    runs.sort((a,b)=>time(b)-time(a));
-    const latest=runs[0];
-    const entry=latest.generation===rank?.generation ? scores.get(id) : null;
-    // Use only complete trials selected by the exported ranking. A probe or
-    // a new pending repeat must not contribute to the score or its timings.
-    const selected=entry?.rounds?.map(t=>runs.find(r=>t.evaluation_id && r.evaluation_id===t.evaluation_id && r.generation===rank.generation));
-    const ranked=selected?.length && selected.length===entry.sample_count && selected.every(Boolean)
-      && Number.isFinite(entry.score_ratio) && entry.score_ratio>0;
-    return {id,latest,entry:ranked?entry:null,trials:ranked?selected:[latest],
-      score:ranked?entry.score_ratio:Infinity};
-  });
-  versions.sort((a,b)=>(order==='fastest' && a.score-b.score) || time(b.latest)-time(a.latest));
-  const names=[...new Set(versions.flatMap(v=>v.trials.flatMap(r=>Object.keys({
-    ...r.case_settings,...r.case_status,...r.cases}))))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
-  const statuses=measurementStatusLabels();
-  const modes=new Set(versions.map(v=>timingLabel(v.trials[0])));
-  const head=names.map(n=>`<th class="mx-number" scope="col">${esc(n)} · μs</th>`).join('');
-  const body=versions.map(({id,latest,entry,trials,score})=>{
-    const row=trials[0], baseline=controlRole(id,oh,row)==='baseline';
-    const name=candidateVersionLabel(id,oh,row.run,row.evaluation_kind,row);
-    const state=latest.terminal===false?tr('待完成','Pending'):evaluationFailed(latest)?tr('失败','Failed'):
-      !entry&&!baseline&&isProbe(row)?tr('部分评测','Partial'):'';
-    const link=`<button class="mx-version-link" data-jump-attempt="${esc(id)}" data-measurement-key="${esc(measurementSelection(trials))}" title="${esc(trials.map(r=>r.run+' · '+r.evaluation_id).join(' / '))}">${esc(name)}</button>`;
-    const cells=names.map(n=>{
-      const m=row.cases?.[n], point=entry?.case_medians?.[n];
-      const ms=point?.candidate_ms ?? sampleMedian(trials.map(r=>{
-        const c=r.cases?.[n];
-        return sampleMedian(baseline?c?.samples_ms:c?.candidate_ms) ?? c?.median_ms;
-      }));
-      const failed=m?.accuracy===false || m?.fallback?.ok===false || m?.failure || row.case_status?.[n]==='failed';
-      const ratio=point?.median_ratio ?? m?.ratio;
-      const value=failed?tr('失败','Failed'):Number.isFinite(ms)?(ms*1000).toFixed(2):
-        row.terminal===false?tr('待完成','Pending'):statuses[row.case_status?.[n]] || '—';
-      const hint=Number.isFinite(ratio)?ratio.toFixed(4)+'×':'';
-      return `<td class="mx-number${failed?' bad':''}" title="${esc(hint)}">${esc(value)}</td>`;
-    }).join('');
-    const ratio=entry?score.toFixed(3)+'×':baseline?tr('基线','Baseline'):'—';
-    return `<tr><th scope="row">${link} ${state?`<small>${state}</small>`:''}${modes.size>1?esc(timingLabel(row)):''}</th>${cells}<td class="mx-number">${ratio}</td></tr>`;
-  }).join('');
-  const tip=tr('各 Shape 的候选与配对基线耗时比取中位数，再取几何平均。越低越快。','Geometric mean of median paired time ratios. Lower is faster.');
-  return `<div class="mx-group"><div class="mx-scroll"><table class="mx-table mx-native mx-compact"><thead><tr>
-    <th scope="col">${tr('版本','Version')}</th>${head}<th scope="col" class="mx-number" title="${tip}">${tr('综合耗时比','Time ratio')}</th>
-    </tr></thead><tbody>${body}</tbody></table></div></div>`;
-}

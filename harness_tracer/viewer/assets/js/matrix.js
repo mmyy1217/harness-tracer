@@ -203,12 +203,26 @@ function renderMatrix() {
   const data = oh?.tilelang_measurements;
   const native = data?.rows?.length || data?.rooflines?.length
     ? performanceView.render(data, oh) : '';
+  function display(html) {
+    const old = el.querySelector?.('.hw-table');
+    const left=old?.scrollLeft, top=old?.scrollTop;
+    el.innerHTML = html;
+    // Diagnostics may precede the first modeled result.
+    if (oh?.hardware_profiles && !el.querySelector('.hw-section') &&
+        (LIVE_API || !native || location.hash==='#performance/hardware')) {
+      el.innerHTML = `<div class="rf-root rf-results">${hardwareView.section(oh, html)}</div>`;
+    }
+    if (old) {
+      const grid = el.querySelector('.hw-table');
+      if (grid) { grid.scrollLeft = left; grid.scrollTop = top; }
+    }
+  }
   if (native && !performanceView.showGroups()) {
-    el.innerHTML = native;
+    display(native);
     return;
   }
   if (!groups.length) {
-    el.innerHTML = native || `<div class="empty-state">${LIVE_API ? viewerText('正在等待首条评测记录…','Waiting for the first evaluation…') : viewerText('暂无带比较契约的候选评测数据。', 'No comparable candidate evaluations.')}</div>`;
+    display(native || `<div class="empty-state">${LIVE_API ? viewerText('正在等待首条评测记录…','Waiting for the first evaluation…') : viewerText('暂无带比较契约的候选评测数据。', 'No comparable candidate evaluations.')}</div>`);
     return;
   }
 
@@ -379,7 +393,7 @@ function renderMatrix() {
     </div>`;
   }).join('');
 
-  el.innerHTML = native + isoBanner + cardsHtml;
+  display(native + isoBanner + cardsHtml);
 }
 
 function caseRooflinePlot(point, status, evidence, color) {

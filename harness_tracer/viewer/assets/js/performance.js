@@ -81,7 +81,7 @@ const performanceView = (function performanceModule(){
     const choices=cohorts(data.rows||[],oh).map(s=>({...s,rows:s.rows.filter(included)}))
       .filter(s=>s.rows.length && (!ui.version || s.rows.some(r=>r.candidate_id===ui.version)));
     const set=choices.find(s=>s.key===ui.cohort) || choices[0];
-    if (!set) return blank(tr('暂无同代、通过精度检查且有终态的候选评测。原始记录见性能矩阵。','No completed verified candidates in a known generation. See the raw matrix.'));
+    if (!set) return blank(tr('暂无同代、通过精度检查且有终态的候选评测。原始记录见评测记录。','No completed verified candidates in a known generation. See the raw matrix.'));
     ui.cohort=set.key;
     const {ids,lines}=aggregate(set,names,oh);
     const field=ui.metric, format=field==='ms'?us:ratio;
@@ -327,7 +327,7 @@ const performanceView = (function performanceModule(){
     const scoped=i=>matches(i.row,i.name) && (ui.view==='roof' || !ui.version || (i.row && inScope(i.row)));
     const selected=items.filter(i=>scoped(i) && (!ui.trials || (i.row && included(i.row))));
     const rows=all.filter(row=>inScope(row) && (!(ui.shape||ui.group) || namesOf(row).some(name=>matches(row,name))));
-    const tabs=[['matrix',tr('性能矩阵','Matrix')],['trend',tr('版本演进','History')],['roof','Roofline'],['resources',tr('资源分解','Resources')]];
+    const tabs=[['matrix',tr('评测记录','Evaluations')],['trend',tr('版本演进','History')],['roof','Roofline'],['resources',tr('资源分解','Resources')]];
     const choices=ui.view==='matrix'?[]:ui.view==='trend'?cohorts(all,oh).flatMap(s=>s.rows):
       [...new Set(items.filter(i=>scoped(i) && i.row).map(i=>i.row))];
     const filters=(groups.size?select('group',tr('分组','Group'),[['',tr('全部','All')],...[...groups].map(g=>[g,g])]):'')+

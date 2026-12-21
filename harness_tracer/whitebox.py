@@ -1,10 +1,15 @@
 """Render a portable whitebox@1 document. Never resolve paths supplied by the document."""
 from collections import defaultdict
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
 import json
+import hashlib
+from .harness.hardware import ProfileStore, attach_profiles
 from pathlib import Path
 
 from .harness.tilelang_history import _paired_rows
+from .harness.evaluation_timing import attach_history
+from .harness.whitebox_context import add_project_events, comparison_edges
 from .harness.whitebox import localize_registered_strategies, _groups
 from .harness.transcript import safe_span
 from .renderer import render_html, write_html_atomic
@@ -156,7 +161,7 @@ def _activity(groups, nodes, gaps):
                 native_activity=agents, knowledge_activity=knowledge, summary={}, lifecycle_events=[])
 
 
-def build(doc, report=None):
+def build(doc, report=None, *, history_dir=None):
     groups = _index(doc)
     nodes, codes = groups["strategy"], groups["candidate"]
     attempts, edges = [], []
@@ -180,6 +185,8 @@ def build(doc, report=None):
         node["candidate_ids"] = sorted(node.get("candidate_ids", []),
             key=lambda cid: codes.get(cid, {}).get("version_number") or float("inf"))
     matrix = _measurements(groups, codes)
+    if history_dir is not None:
+        attach_history(doc, matrix["rows"], history_dir)
     gaps = [dict(gap, message=gap.get("message") or gap.get("reason") or gap.get("kind") or str(gap))
             if isinstance(gap, dict) else dict(message=str(gap)) for gap in doc.get("gaps") or []]
     matrix["warnings"] = [g["message"] for g in gaps]
@@ -202,6 +209,13 @@ def build(doc, report=None):
                 execution_timeline=_activity(groups, nodes, gaps))
     view["baseline_view"] = doc.get("baseline_view", {})
     view["evidence"] = doc["evidence"]
+    root = history_dir.resolve() if history_dir is not None else None
+    if root:
+        add_project_events(root, view["execution_timeline"], matrix["rows"])
+    # Presentation-only comparisons cannot establish lineage, adoption or ranking.
+    links = comparison_edges(doc, attempts, matrix["rows"], root, compare=not edges and not nodes)
+    if links:
+        view["comparison_edges"] = links
     return dict(schema="agent-tracing/dag@1", meta=dict(title=project, trace_id=project, language="zh-CN",
                 operator_harness_sig=json.dumps([doc["generation"], doc["revision"]])),
                 operator_harness=view, attempts=attempts, edges=edges, event_count=len(matrix["rows"]),
@@ -209,49 +223,78 @@ def build(doc, report=None):
                 primitives=[], global_profiling={}, global_usage={}, preview_health=dict(state="current"))
 
 
-def serve(path, port):
+def serve(path, port, history_dir=None, *, profile_dir=None):
     cached = {}
+    profiles = ProfileStore(profile_dir)
 
     def refresh():
         stat = path.stat()
         signature = stat.st_ino, stat.st_mtime_ns, stat.st_size
-        if cached.get("signature") == signature:
+        records = profiles.scan()
+        same_profiles = records == cached.get("profiles")
+        if cached.get("signature") == signature and same_profiles:
             return
         doc = json.loads(path.read_bytes())
         if cached and doc["project"] != cached["project"]:
             raise ValueError("The live project changed")
         if cached and doc["generation"] == cached["generation"] and doc["revision"] <= cached["revision"]:
-            cached["signature"] = signature
-            return
-        dag = build(doc)
+            if same_profiles:
+                cached["signature"] = signature
+                return
+            # A late profile can arrive after the final evaluation. Never roll
+            # back the accepted snapshot when refreshing the diagnostic data.
+            doc = cached["doc"]
+        dag = build(doc, history_dir=history_dir)
+        # Some exporters replace the start receipt with the terminal in the
+        # next revision. Retain only starts actually seen in this generation.
+        if history_dir is None and cached and cached["generation"] == doc["generation"]:
+            old = cached["dag"]["operator_harness"]["tilelang_measurements"]["rows"]
+            starts = {(r.get("run"), r["evaluation_id"]): r.get("started_at") or r.get("recorded_at")
+                      for r in old if r.get("started_at") or r.get("evaluation_kind") == "evaluation_start"}
+            for row in dag["operator_harness"]["tilelang_measurements"]["rows"]:
+                start = starts.get((row.get("run"), row["evaluation_id"]))
+                if start:
+                    row.setdefault("started_at", start)
+        attach_profiles(dag, records, doc["generation"])
+        body = json.dumps(dag, allow_nan=False).encode()
         cached.update(project=doc["project"], generation=doc["generation"], revision=doc["revision"],
-                      signature=signature, dag=dag, body=json.dumps(dag, allow_nan=False).encode(),
-                      etag='"%s-%s"' % (stat.st_mtime_ns, stat.st_ino))
+                      signature=signature, dag=dag, body=body, profiles=records, doc=doc,
+                      etag='"' + hashlib.sha256(body).hexdigest() + '"')
+
+    snapshot_lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_request(self, code="-", size="-"):
+            if code not in (200, 304):
+                super().log_request(code, size)
+
         def do_GET(self):
             if self.path not in ("/", "/index.html", "/api/dag"):
                 return self.send_error(404)
             try:
-                refresh()
+                with snapshot_lock:
+                    refresh()
+                    snapshot = cached.copy()
             except (AttributeError, ValueError, KeyError, TypeError, OSError):
                 return self.send_error(503, "Invalid whitebox update")
-            if self.headers.get("If-None-Match") == cached["etag"]:
+            if self.headers.get("If-None-Match") == snapshot["etag"]:
                 self.send_response(304)
                 self.end_headers()
                 return
             api = self.path == "/api/dag"
-            body = cached["body"] if api else render_html(cached["dag"], live_api="/api/dag").encode()
+            body = snapshot["body"] if api else render_html(snapshot["dag"], live_api="/api/dag").encode()
             self.send_response(200)
             self.send_header("Content-Type", ("application/json" if api else "text/html") + "; charset=utf-8")
-            self.send_header("ETag", cached["etag"])
+            self.send_header("ETag", snapshot["etag"])
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
     refresh()
-    with HTTPServer(("127.0.0.1", port), Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         print(f"Whitebox http://127.0.0.1:{server.server_port}/", flush=True)
         try:
             server.serve_forever()
@@ -263,12 +306,13 @@ def run(args):
     if args.live:
         if args.input == "-" or args.strategy_report:
             raise ValueError("Live mode requires a JSON file with embedded annotations")
-        serve(Path(args.input), args.port)
+        serve(Path(args.input), args.port, args.history_dir, profile_dir=args.profile_dir)
         return 0
     import sys
     doc = json.load(sys.stdin) if args.input == "-" else json.loads(Path(args.input).read_bytes())
     report = json.loads(args.strategy_report.read_bytes()) if args.strategy_report else None
-    dag = build(doc, report)
+    dag = build(doc, report, history_dir=args.history_dir)
+    attach_profiles(dag, ProfileStore(args.profile_dir).scan(), doc["generation"])
     output = args.output.resolve()
     write_html_atomic(output, render_html(dag))
     if args.meta:

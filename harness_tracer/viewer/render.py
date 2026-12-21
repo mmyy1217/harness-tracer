@@ -38,6 +38,7 @@ JS_ASSETS: Tuple[str, ...] = (
     "roofline.js",
     "performance.js",
     "materials.js",
+    "hardware.js",
     "app.js",
 )
 
@@ -72,6 +73,7 @@ def _load_bundle(live: bool = False) -> Tuple[str, str, str, str]:
     styles_css = assets_root.joinpath("styles.css").read_text(encoding="utf-8")
 
     styles_css += "\n" + assets_root.joinpath("roofline_live.css" if live else "roofline.css").read_text(encoding="utf-8")
+    styles_css += "\n" + assets_root.joinpath("hardware.css").read_text(encoding="utf-8")
     js_dir = assets_root.joinpath("js")
     js_parts = []
     digest = hashlib.sha256()

@@ -271,7 +271,10 @@ function renderOhBar() {
     if (isHarnessDag) {
       const hasPivot = (DAG.edges || []).some(e => e.type === 'pivoted_from');
       const flat=oh.live_candidates && !oh.strategy_nodes?.length && !DAG.edges?.length;
-      leg.innerHTML = flat ? viewerText('未登记继承关系，按版本排列。单击查看详情。','No recorded parent links. Select a version for details.') :
+      leg.innerHTML = flat && oh.comparison_edges?.length ?
+        '<div class="legend-item"><span class="legend-line dashed-blue"></span>'+
+        viewerText('虚线按源码相似度对比早期版本，未登记继承关系','Dashed lines compare earlier snapshots by similarity. Parentage unknown.')+'</div>' :
+        flat ? viewerText('未登记继承关系，按版本排列。单击查看详情。','No recorded parent links. Select a version for details.') :
         `<div class="legend-item"><span class="legend-line" style="background:#14b8a6"></span>${viewerText('策略分支', 'Strategy branch')}</div>` +
         `<div class="legend-item"><span class="legend-dot" style="background:var(--code-lineage)"></span><span class="legend-line" style="background:var(--code-lineage)"></span>${viewerText('代码继承', 'Code lineage')} (code_from)</div>` +
         (hasPivot ? `<div class="legend-item"><span class="legend-line dashed-red"></span>${viewerText('失败转向', 'Pivot after failure')} (pivoted_from)</div>` : '') +
@@ -299,7 +302,7 @@ function renderOhBar() {
   const mxGroups = (oh && Array.isArray(oh.comparison_groups)) ? oh.comparison_groups : [];
   if (tabMatrix) {
     const native = oh?.tilelang_measurements;
-    tabMatrix.style.display = mxGroups.length || native?.rows?.length || native?.rooflines?.length || (LIVE_API && native) ? '' : 'none';
+    tabMatrix.style.display = mxGroups.length || native?.rows?.length || native?.rooflines?.length || oh?.hardware_profiles?.length || (LIVE_API && native) ? '' : 'none';
     const label = viewerText('性能分析', 'Performance');
     tabMatrix.textContent = mxGroups.length > 1 ? `${label} (${mxGroups.length})` : label;
     tabMatrix.title = viewerText('同口径对照、版本演进与硬件分析', 'Matrix, trends and hardware analysis');
@@ -486,6 +489,13 @@ function switchView(v, trial) {
   if (v === 'matrix' && trial?.id) performanceView.follow(trial.id,trial.key);
   else if (v === 'matrix' && state.view === 'dag' && state.selection.kind === 'attempt'
       && typeof performanceView !== 'undefined') performanceView.follow(state.selection.id);
+  // A direct link should still open the visible tab after refresh.
+  if (ohData() && (v === 'dag' || v === 'timeline') &&
+      (location.hash === '#dag' || location.hash === '#timeline' || location.hash === '#hardware' || location.hash.startsWith('#performance') || !location.hash)) {
+    if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
+  } else if (v === 'matrix' && ['#dag', '#timeline'].includes(location.hash)) {
+    history.replaceState(null, '', '#performance');
+  }
   state.view = v;
   renderKnowledgeColumn();
   document.getElementById('tab-materials').classList.toggle('active', v === 'materials');
@@ -504,6 +514,9 @@ function switchView(v, trial) {
   renderOhBar();
   if (v === 'dag') renderDag();
   renderDrawer();
+  // The reader and knowledge column reserve width after the graph is measured.
+  // Keep a manual pan/zoom intact when the user returns to this tab.
+  if (v === 'dag' && !state.selection.kind && followingLayout()) fitGraph();
   if (v === 'materials') renderMaterials();
   if (v === 'timeline') renderTimeline();
   if (v === 'profiling') renderProfiling();
@@ -536,7 +549,10 @@ function toggleRefEdges() {
 }
 
 
+// Discard responses started before a pause, even after a quick resume.
+let liveEpoch = 0;
 function toggleLive() {
+  liveEpoch++;
   state.liveEnabled = !state.liveEnabled;
   state.liveDisconnected = true;
   refreshLivePhases(DAG);
@@ -605,7 +621,7 @@ function fitGraph() {
   const vw = vpEl.clientWidth || 900;
   const vh = vpEl.clientHeight || 620;
   const b = state.bounds || { minX: 0, minY: 0, maxX: 800, maxY: 500 };
-  const padX = 56, padY = b.mainCenter != null ? 16 : 52;
+  const padX = Math.min(56, vw * 0.035), padY = b.mainCenter != null ? 16 : 52;
   const topInset = Math.max(0,(vpEl.querySelector('.canvas-hud')?.offsetHeight || 0) + 16 - padY);
   const gw = Math.max(1, b.maxX - b.minX);
   const gh = Math.max(1, b.maxY - b.minY);
@@ -916,6 +932,8 @@ document.getElementById('drawer-body').addEventListener('click', e => {
   }
   const roof=e.target.closest('[data-open-roofline]');
   if(roof) {
+    hardwareView.show(false);
+    if(location.hash==='#performance/hardware') history.replaceState(null,'','#performance/roof');
     performanceView.open('roof',null,{id:roof.dataset.openRoofline,key:roof.dataset.measurementKey});
     document.getElementById('matrix-view').scrollTop=0;
     return;
@@ -1161,6 +1179,7 @@ document.getElementById('profiling-view').addEventListener('click', e => {
 const mxViewEl = document.getElementById('matrix-view');
 if (mxViewEl) {
   if (typeof performanceView !== 'undefined') performanceView.bind(mxViewEl);
+  if (typeof hardwareView !== 'undefined') hardwareView.bind(mxViewEl);
   mxViewEl.addEventListener('click', e => {
     const jump = e.target.closest('[data-jump-attempt]');
     if (jump) {
@@ -1232,8 +1251,7 @@ function defaultSelectedAttemptId() {
 }
 
 if (ohData()) {
-  // Start Operator Harness in full-width clean overview (`idle`) so the entire strategy + candidate
-  // graph and all code_from edges are immediately readable without dimming or drawer occlusion.
+  // Keep the entire graph undimmed, even when the reader previews a default source.
   state.foldLeaves = false;
   state.selection = { kind: null, id: null };
 } else {
@@ -1267,9 +1285,11 @@ if (LIVE_API) {
   async function pollPreview() {
     if (!state.liveEnabled || polling) return;
     polling = true;
+    const epoch = liveEpoch;
     try {
       const headers = validator ? {'If-None-Match':validator} : {};
       const res = await fetch(LIVE_API, { cache: 'no-store', headers, signal: AbortSignal.timeout(8000) });
+      if (epoch !== liveEpoch) return;
       if (res.status === 304 && validator) {
         state.liveDisconnected = false;
         refreshLivePhases(DAG);
@@ -1284,6 +1304,7 @@ if (LIVE_API) {
         return;
       }
       const fresh = await res.json();
+      if (epoch !== liveEpoch) return;
       state.liveDisconnected = false;
       const sig = fresh.meta?.operator_harness_sig;
       const ohChanged = sig ? sig !== DAG.meta?.operator_harness_sig
@@ -1316,6 +1337,7 @@ if (LIVE_API) {
         refreshLivePhases(fresh);
       }
     } catch (_) {
+      if (epoch !== liveEpoch) return;
       validator = null;
       state.liveDisconnected = true;
       refreshLivePhases(DAG);
@@ -1347,8 +1369,9 @@ function toggleViewerTheme() {
   try { localStorage.setItem('agent-tracing.theme', root.dataset.theme); } catch (_) {}
   updateThemeButton();
 }
-if (location.hash === '#timeline') switchView('timeline');
 function openPerformance() {
+  hardwareView.show(false);
+  if(location.hash!=='#performance') history.replaceState(null,'','#performance');
   const data=ohData()?.tilelang_measurements;
   const modeled=data && performanceView.observations(data).some(item=>
     item.response?.ok!==false && item.response?.result);
@@ -1356,6 +1379,17 @@ function openPerformance() {
   document.getElementById('matrix-view').scrollTop=0;
 }
 function routePerformance() {
+  const hardware=location.hash==='#hardware'||location.hash==='#performance/hardware';
+  if(hardware && ohData()) {
+    hardwareView.show(true);
+    if(location.hash==='#hardware') history.replaceState(null,'','#performance/hardware');
+    performanceView.open('roof');
+    requestAnimationFrame(()=>document.querySelector('#matrix-view .hw-section')?.scrollIntoView({block:'start'}));
+    return;
+  }
+  if(location.hash.startsWith('#performance')) hardwareView.show(false);
+  if (location.hash === '#dag' || (!location.hash && ohData()?.comparison_edges?.length)) return switchView('dag');
+  if (location.hash === '#timeline') return switchView('timeline');
   const path=location.hash.match(/^#performance(?:\/(matrix|trend|roof|resources|latency)(?:\/(kernel))?)?$/);
   const data=ohData()?.tilelang_measurements;
   if (!data) return;
@@ -1502,12 +1536,17 @@ function syncCodePanel() {
     const number = c => oh?.candidates?.[c]?.version_number || 0;
     cid = ids.includes(previous) ? previous : ids.reduce((a,b)=>number(a)>number(b)?a:b,null);
   }
+  if (!kind && oh?.live_candidates) {
+    const readable = a=>a.code_changes?.files?.some(f=>f.content!=null);
+    const preferred = DAG.attempts.find(a=>a.id===DAG.promoted_attempt_id && readable(a));
+    cid = (preferred || [...DAG.attempts].reverse().find(readable))?.id;
+  }
   const att = DAG.attempts.find(a => a.id === cid);
   const files = comparisonFiles(att,oh);
   const reference = effectiveCodeBase(att,oh);
   const same = !state.readerShowSource && panel?.cid === cid && panel?.owner === JSON.stringify(state.selection);
   state.readerShowSource = false;
-  panel?.classList.toggle('idle-reader', !!oh && !kind);
+  panel?.classList.toggle('idle-reader', !!oh && !kind && !att);
   if (same && panel && panel.record === att?.code_changes && panel.compared === comparisonBase(cid) && panel.reference === reference && panel.baseRecord === reference?.code_changes && state.language === panel.language) return;
   const preferred = state.readerFiles.get(cid);
   const file = files.find(f=>f.path===preferred && (f.content != null || (same && panel.mode==="diff" && f.diff))) ||
@@ -1523,7 +1562,7 @@ function showCode(att, file, mode) {
     document.getElementById('viewer-workspace').append(panel);
   }
   const files = comparisonFiles(att,ohData());
-  panel.classList.toggle('idle-reader', !!ohData() && !state.selection.kind);
+  panel.classList.toggle('idle-reader', !!ohData() && !state.selection.kind && !att);
   const i = files.indexOf(file);
   const actions = file ? codeActions(att,i) : '';
   if (file && !actions.includes(`data-kind="${mode}"`)) mode = mode === 'source' ? 'diff' : 'source';

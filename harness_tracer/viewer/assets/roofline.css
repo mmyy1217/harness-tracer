@@ -222,3 +222,13 @@
 .rf-trials div {flex:1 1 340px;max-height:55px;overflow:auto}
 .rf-trials div span,.rf-trials b {color:var(--text);font-weight:500}
 .rf-trials div span {display:inline-block;max-width:100%}
+
+.rf-coordinates {margin-top:8px;display:grid;gap:5px;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.rf-coordinates>div {display:grid;grid-template-columns:auto 1fr;gap:8px;align-items:baseline;cursor:help}
+.rf-coordinates span {text-align:right}
+.rf-coordinates strong {font-weight:600;color:var(--text-bright);white-space:nowrap}
+
+.rf-work {cursor:help;text-decoration:underline dotted;text-underline-offset:3px;white-space:nowrap}
+.rf-work:is(:focus-visible,:hover) {color:var(--text-bright)}
+.rf-tooltip.rf-work-tip {width:min(440px,94vw);white-space:pre-line;font-variant-numeric:tabular-nums;line-height:1.65}
+.rf-work-tip::first-line {font-weight:650;color:var(--rf-best)}

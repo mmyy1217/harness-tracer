@@ -125,7 +125,9 @@ function buildUnifiedStrategyModel(oh) {
   // (so actor filtering never mislabels a derived candidate as root `首版`), while
   // restricting canvas-drawn `codeEdges` to visible endpoints.
   const allCodeEdges = candidateLineageEdges(oh);
-  const codeEdges = allCodeEdges.filter(e => visById.has(e.source) && visById.has(e.target));
+  const displayEdges = allCodeEdges.length || nodes.some(n=>!n.synthetic) ? allCodeEdges :
+    (oh.comparison_edges || []).filter(e=>e.type==='snapshot_compare');
+  const codeEdges = displayEdges.filter(e => visById.has(e.source) && visById.has(e.target));
   const pivotEdges = (DAG.edges || []).filter(e => e.type === 'pivoted_from' && visById.has(e.source) && visById.has(e.target));
   const intraCodeEdgesByOwner = new Map();
   for (const e of codeEdges) {
@@ -568,7 +570,7 @@ function layoutNativeStrategyCards(nodes, model, strategyEdges, cardWidth, width
 
   // Candidate lineage sets layout ranks without creating strategy edges.
   for (const edge of model.codeEdges) {
-    if (edge.type !== 'code_from') continue;
+    if (edge.type !== 'code_from' && edge.type !== 'snapshot_compare') continue;
     const parent = model.candOwnerNode.get(edge.source);
     const child = model.candOwnerNode.get(edge.target);
     if (!parent || !child || parents.get(child).has(parent) || wouldCycle(parent, child)) continue;
@@ -1606,7 +1608,8 @@ function renderUnifiedSvgEdges() {
     const sw = dimmed ? 1 : fs.focused ? 1.65 : strong ? 1.4 : 1.25;
     const dotR = dimmed ? 1.8 : fs.focused ? 2.6 : 2.2;
     const opacity = dimmed ? 0.14 : 1;
-    const dashAttr = it.isPivot ? 'stroke-dasharray="5,4"' : '';
+    const compare = e.type === 'snapshot_compare';
+    const dashAttr = compare ? 'stroke-dasharray="4,4"' : it.isPivot ? 'stroke-dasharray="5,4"' : '';
     let strokeCol = 'var(--code-lineage)', arrId = 'arr-code';
     if (it.isPivot) {
       strokeCol = '#ef4444';
@@ -1615,9 +1618,11 @@ function renderUnifiedSvgEdges() {
 
     const foldNote = (srcA.folded || dstA.folded) ? '（含已折叠端点，点击展开）' : '';
     if (e.type === 'absorbed') { strokeCol = 'var(--day-green, #34d399)'; arrId = 'arr-absorbed'; }
-    const kindLbl = e.type === 'absorbed' ? '吸收优化 (absorbed)' : it.isPivot ? '失败转向 (pivoted_from)' : '代码继承 (code_from)';
+    const kindLbl = compare ? viewerText('源码对比 · 非继承关系','Snapshot comparison · not lineage') : e.type === 'absorbed' ? '吸收优化 (absorbed)' : it.isPivot ? '失败转向 (pivoted_from)' : '代码继承 (code_from)';
     const tipHead = esc(`${e.source} → ${e.target} · ${kindLbl}${foldNote}`);
-    const tipBody = esc(e.reason || (it.isPivot ? `转向自 ${e.source}` : `代码继承自 ${e.source}`));
+    const comparisonNote = compare && (e.match==='identical' ? viewerText('源码内容相同','Identical source') :
+      viewerText('与较早版本相比，非空行内容差异数（忽略顺序）','Nonempty line differences from earlier snapshot (order ignored)')+' '+e.changed_lines);
+    const tipBody = esc(comparisonNote || e.reason || (it.isPivot ? `转向自 ${e.source}` : `代码继承自 ${e.source}`));
 
     candSvgHtml += `<g class="edge-group" opacity="${opacity}" style="color:${strokeCol}">
       <path class="edge-hit" d="${dHit}" fill="none" stroke="transparent" stroke-width="10" data-tip-head="${tipHead}" data-tip-body="${tipBody}"></path>
@@ -1628,7 +1633,7 @@ function renderUnifiedSvgEdges() {
     const touchesPrimaryAttempt = Boolean(
       hl && hl.mode === 'attempt' && (e.source === hl.primaryCand || e.target === hl.primaryCand)
     );
-    const showPillText = it.pillText || (touchesPrimaryAttempt && !model.compactNative ? (e.type === 'absorbed' ? '吸收优化' : it.isPivot ? '转向 · pivoted_from' : '代码继承 · code_from') : '');
+    const showPillText = compare ? '' : it.pillText || (touchesPrimaryAttempt && !model.compactNative ? (e.type === 'absorbed' ? '吸收优化' : it.isPivot ? '转向 · pivoted_from' : '代码继承 · code_from') : '');
     if (showPillText && !it.intra && !dimmed) {
       const bw = estimatePillWidth(showPillText);
       const bh = 20;

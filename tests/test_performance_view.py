@@ -480,3 +480,122 @@ assert.equal(candidateVersionLabel('bench-one',oh),'C1 · first');
 assert.equal(candidateVersionLabel('bench-control',oh),'C3 · A/A 对照');
 assert.equal(controlRole('bench-one',oh,{run:'aa'}),null);
 """)
+
+
+def test_work_tooltip_recomputes_h12_and_checks_provenance():
+    js_test(r"""
+const oh={project:{project_id:'kda-prefill-h12'}};
+const name='bs1_4k', ev={source:'perf/roofline.py'};
+const p={input:{ops:6845104128},shape:{name},p:{input_evidence:{ops:ev}},
+  item:{row:{case_settings:{[name]:{lengths:[4096]}}}}};
+const hint=()=>rooflineData.inputExplanation(p,oh,'ops','6845.1');
+assert.match(hint(),/4096 × 12 × \(6 × 128² \+ 10 × 32 × 128\)/);
+assert.match(hint(),/6,845,104,128 ÷ 1,000,000 ≈ 6845.1 MFLOP/);
+assert.match(hint(),/perf\/roofline.py/);
+p.item.row.case_settings[name].lengths=[2048,2048];
+assert.match(hint(),/2 × 2048 = 4096/);
+p.item.row.case_settings[name].lengths=[1,4095];
+assert.doesNotMatch(hint(),/10CD/);
+p.item.row.case_settings[name].lengths=[4096];
+p.input.ops++;
+assert.doesNotMatch(hint(),/10CD/);
+p.input.ops--;
+assert.doesNotMatch(rooflineData.inputExplanation(p,{},'ops','6845.1'),/10CD/);
+ev.source='another estimator';
+assert.doesNotMatch(hint(),/10CD/);
+ev.formula='custom model';
+assert.match(hint(),/custom model/);
+assert.doesNotMatch(hint(),/10CD/);
+""")
+
+
+def test_work_mouse_and_keyboard_hints_are_plain_text():
+    js_test(r"""
+const payload='<img src=x onerror=BAD()>';
+const item={name:'a',run:'r',response:{ok:true,result:{
+  inputs:{ops:6845104128,bytes_moved:64585728,duration_ms:.3},
+  input_evidence:{ops:{formula:payload}},peak_gflops:432000,memory_bandwidth_gbps:4000}}};
+const page=rooflineView.render([item],{},null);
+assert.equal((page.match(/data-metric="ops"/g)||[]).length,2);
+assert.equal((page.match(/data-metric="bytes_moved"/g)||[]).length,1);
+assert.ok(page.includes('64.5857 MB'));
+assert.ok(page.includes('6845.1 MFLOP'));
+assert.ok(!page.includes(payload));
+const innerWidth=1200, innerHeight=800, handlers={};
+let tip;
+const document={addEventListener(){}, createElement:()=>({
+  classList:{add(){}},setAttribute(){},style:{},remove(){tip=null},offsetWidth:386,offsetHeight:250})};
+const root={querySelector:()=>tip,append:t=>tip=t};
+const work={closest:s=>s==='.rf-work'?work:null,getAttribute:()=>payload,
+  getBoundingClientRect:()=>({left:1080,right:1160,top:300,bottom:320})};
+rooflineView.bind({querySelector:()=>root,addEventListener:(event,f)=>handlers[event]=f});
+handlers.pointerover({target:work});
+assert.equal(tip.textContent,payload);
+assert.ok(parseFloat(tip.style.left)+tip.offsetWidth<=1080);
+handlers.pointerout({target:work});
+assert.ok(!tip);
+handlers.focusin({target:work});
+assert.equal(tip.textContent,payload);
+handlers.keydown({key:'Escape',stopPropagation(){}});
+assert.ok(!tip);
+""")
+
+
+def test_traffic_explanation_for_frozen_h12_shapes():
+    js_test(r"""
+const oh={project:{project_id:'kda-prefill-h12'}};
+const ev={kind:'estimated',source:'perf/roofline.py'};
+function point(b,n) {
+  const bytes_moved=b*n*12*1282+(b+Math.ceil(b/2))*12*128*128*4;
+  const name='bs'+b+'_'+n/1024+'k';
+  return {input:{bytes_moved},shape:{name},p:{input_evidence:{bytes_moved:ev}},
+    item:{row:{case_settings:{[name]:{lengths:Array(b).fill(n)}}}}};
+}
+const describe=p=>rooflineData.inputExplanation(p,oh,'bytes_moved',String(+(p.input.bytes_moved/1e6).toPrecision(6)));
+for(const b of [1,2,4]) for(const k of [4,8,16,32,64,128]) {
+  const hint=describe(point(b,1024*k));
+  assert.match(hint,/10D/);
+  assert.match(hint,/读初态/);
+  assert.ok(!hint.includes('分项无效'));
+}
+const p=point(4,131072), hint=describe(p);
+assert.match(hint,/4 × 524288 × 12 × 128 × 2 = 6,442,450,944 B/);
+assert.match(hint,/1,610,612,736 B/);
+assert.match(hint,/12,582,912 B/);
+assert.match(hint,/1,572,864 B/);
+assert.match(hint,/3,145,728 B/);
+assert.match(hint,/8,070,365,184 ÷ 1,000,000 ≈ 8070.37 MB/);
+assert.doesNotMatch(describe({...p,kernel:true}),/10D/);
+ev.kind='measured';
+assert.doesNotMatch(describe(p),/10D/);
+ev.kind='estimated';
+p.input.bytes_moved++;
+assert.doesNotMatch(describe(p),/10D/);
+""")
+
+
+def test_shared_formula_terms_for_other_projects_and_invalid_totals():
+    js_test(r"""
+const oh={project:{project_id:'example-gemm'}};
+const ev={formula:'2MNK',substitution:'2 × 4 × 5 × 6',terms:[{label:'GEMM',factors:[2,4,5,6]}]};
+const p={input:{ops:240,bytes_moved:148},p:{input_evidence:{ops:ev}},
+  shape:{name:'test'},item:{row:{case_settings:{test:{}}}}};
+const hint=key=>rooflineData.inputExplanation(p,oh,key,String(p.input[key]/1e6));
+assert.match(hint('ops'),/2 × 4 × 5 × 6 = 240 FLOP/);
+assert.doesNotMatch(hint('ops'),/10CD/);
+const terms=[{label:'A',factors:[4,6,2]},{label:'B',factors:[6,5,2]},{label:'C',value:40}];
+p.item.row.case_settings.test.input_evidence={bytes_moved:{formula:'2(MK + KN + MN)',terms}};
+assert.match(hint('bytes_moved'),/4 × 6 × 2 = 48 B/);
+assert.match(hint('bytes_moved'),/6 × 5 × 2 = 60 B/);
+assert.match(hint('bytes_moved'),/148 ÷ 1,000,000 = 0.000148 MB/);
+for(const bad of [true,-1,39.5,42,'40',Number.MAX_SAFE_INTEGER]) {
+  terms[2].value=bad;
+  assert.match(hint('bytes_moved'),/分项无效/);
+  assert.doesNotMatch(hint('bytes_moved'),/4 × 6/);
+}
+delete p.item.row.case_settings.test.input_evidence;
+p.p.byte_breakdown={input:108,output:40};
+assert.match(hint('bytes_moved'),/input　108 B/);
+delete p.p.byte_breakdown;
+assert.doesNotMatch(hint('bytes_moved'),/10D|初态|Q\/K/);
+""")

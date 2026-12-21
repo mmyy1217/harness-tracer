@@ -213,5 +213,94 @@ const rooflineData = (function(){
     const pairedGM=matched.length?Math.exp(avg(matched.map(Math.log))):null;
     return {baseline,current,gm,pairedGM,pairedCount:matched.length,count:ratios.length,wins:ratios.filter(r=>r<1).length};
   }
-  return {models,resources,avg,summary,pairedRatio,compare,pos,text};
+  const formatCount=n=>Number.isSafeInteger(n)?n.toLocaleString('en-US'):String(n);
+
+  // Compatibility with the H12 estimator, whose older exports cite the source
+  // without the formula. Do not infer a workload from its numerical value.
+  function h12Evidence(key,total,settings,source) {
+    const lengths=settings?.lengths;
+    if(!source.includes('perf/roofline.py') || !Array.isArray(lengths) || !lengths.length ||
+        !lengths.every(n=>Number.isSafeInteger(n) && n>0 && n%32===0)) return;
+    const T=lengths.reduce((a,b)=>a+b,0), B=lengths.length, H=12, D=128, C=32;
+    const tokens=B>1 && lengths.every(n=>n===lengths[0]) ? B+' × '+lengths[0]+' = '+T : String(T);
+    const common={source:'perf/roofline.py · estimate()  /  perf/spec.json',
+      scope:tr('总 token 数','Total tokens')+' T = '+tokens+'\n'+
+        tr('头数','Heads')+' H = '+H+' · '+tr('头维度','Head dim')+' D = '+D};
+    if(key==='ops' && T*H*(6*D**2+10*C*D)===total) {
+      return {...common,scope:common.scope+' · '+tr('块长','Chunk')+' C = '+C,
+        formula:'T × H × (6D² + 10CD)',
+        substitution:T+' × '+H+' × (6 × '+D+'² + 10 × '+C+' × '+D+')',
+        note:tr('每次乘加计 2 FLOP。6D² 来自 3 次状态矩阵乘法，10CD 来自两次打分、W、U 和局部输出。未计求解器和调度额外开销。',
+          '2 FLOP per multiply-add. 6D² counts three state products. 10CD counts two scores, W, U and local output. Excludes the solver and scheduling overhead.')};
+    }
+    const initial=Math.ceil(B/2);
+    if(key!=='bytes_moved' || T*H*(10*D+2)+(initial+B)*H*D**2*4!==total) return;
+    return {...common,kind:'estimated',scope:common.scope+' · '+tr('批量','Batch')+' B = '+B,
+      formula:'T × H × (10D + 2) + (⌈B/2⌉ + B) × H × D² × 4',
+      terms:[
+        {label:tr('读 Q/K/V/G','Read Q/K/V/G'),factors:[4,T,H,D,2]},
+        {label:tr('写 Y','Write Y'),factors:[T,H,D,2]},
+        {label:tr('读 β','Read β'),factors:[T,H,2]},
+        {label:tr('读初态','Initial state'),factors:[initial,H,D,D,4]},
+        {label:tr('写末态','Final state'),factors:[B,H,D,D,4]}],
+      note:tr('BF16 每元素 2 B，状态为 FP32，每元素 4 B。仅读取偶数序号的初态，写回全部末态。最低流量估算，未计元数据、参数、临时缓冲及重复访存。',
+        'BF16 uses 2 B and FP32 states use 4 B per element. Read even-indexed initial states and write all final states. Minimum traffic excludes metadata, parameters, scratch and repeated access.')};
+  }
+
+  // Terms are sums of nonnegative integer products. Formula strings are
+  // display-only and never evaluated. Require an exact total in base units.
+  function explainTerms(terms,total,unit) {
+    if(!Array.isArray(terms) || !terms.length || !Number.isSafeInteger(total)) return null;
+    const rows=[];
+    let sum=0;
+    for(const term of terms) {
+      const factors=term?.factors ?? [term?.value];
+      if(!text(term?.label) || !Array.isArray(factors) || !factors.length ||
+          !factors.every(n=>Number.isSafeInteger(n) && n>=0)) return null;
+      const count=factors.reduce((a,b)=>a*b,1);
+      if(!Number.isSafeInteger(count) || (term.value!=null && term.value!==count)) return null;
+      sum+=count;
+      const expression=factors.length>1 ? factors.join(' × ')+' = ' : '';
+      rows.push(term.label+'　'+expression+formatCount(count)+' '+unit);
+    }
+    return sum===total ? rows : null;
+  }
+
+  function inputExplanation(p,oh,key,display) {
+    const total=p.input[key], traffic=key==='bytes_moved';
+    if(!Number.isFinite(total) || total<0) return '';
+    const unit=traffic?'B':'FLOP', name=p.shape.name;
+    const settings=p.item.row?.case_settings?.[name];
+    const evidence=p.p.input_evidence?.[key] || p.input.input_evidence?.[key] || {};
+    let ev=evidence;
+    if(ev.terms==null) {
+      const breakdown=traffic && (p.p.byte_breakdown || p.input.layer_bytes);
+      const declared=!p.kernel && settings?.input_evidence?.[key];
+      if(!ev.formula && declared?.terms) {
+        ev={...ev,...declared};
+      } else if(breakdown && typeof breakdown==='object' && Object.keys(breakdown).length) {
+        ev={...ev,terms:Object.entries(breakdown).map(([label,value])=>({label,value}))};
+      } else if(!ev.formula && !ev.substitution && !p.kernel && oh?.project?.project_id==='kda-prefill-h12' &&
+                (!traffic || ev.kind==='estimated')) {
+        ev=h12Evidence(key,total,settings,text(ev.source)) || ev;
+      }
+    }
+    const heading=traffic ? (ev.kind==='estimated'?tr('估算流量','Estimated traffic'):tr('访存量','Traffic')) : tr('计算量','Work');
+    const lines=[(name || p.shape.short)+' · '+heading];
+    const parts=explainTerms(ev.terms,total,unit);
+    if(ev.terms!=null && !parts) {
+      lines.push(tr('分项无效或合计与记录不符，仅显示原始总量。','Invalid terms or mismatched sum. Showing the recorded total only.'));
+    } else {
+      if(text(ev.scope)) lines.push(text(ev.scope));
+      if(text(ev.formula)) lines.push(text(ev.formula));
+      if(text(ev.substitution)) lines.push('= '+text(ev.substitution));
+      if(parts) lines.push(...parts);
+      if(parts || ev.formula || ev.substitution) lines.push('= '+formatCount(total)+' '+unit);
+    }
+    lines.push(formatCount(total)+' ÷ 1,000,000 '+(Number(display)===total/1e6?'=':'≈')+' '+display+' M'+unit);
+    if(text(ev.note) && (ev.terms==null || parts)) lines.push(text(ev.note));
+    if(text(ev.source)) lines.push(tr('依据　','Source  ')+text(ev.source));
+    return lines.join('\n');
+  }
+  return {models,resources,avg,summary,pairedRatio,compare,pos,text,inputExplanation};
 })();

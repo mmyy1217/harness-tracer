@@ -38,6 +38,58 @@ tilelang-harness trace --project decode --live
 
 独立渲染只需 JSON，无需安装生产端或复制项目目录。可用 `whitebox -` 接收标准输入，`--meta PATH` 另存面板数据。若生产端已原子更新文件，使用 `harness-tracer whitebox whitebox.json --live` 跟随。仅监听本机，忽略同代重复或过期版本。报告可能包含命令、源码和输出，分享前请检查。
 
+旧版快照只有评测结束时间时，可显式指定本地历史目录，例如
+`harness-tracer whitebox whitebox.json --live --history-dir .tilelang-harness/decode`。
+每次读取新快照时，查看器会匹配同一代次、运行和评测的起止记录，并标出用例检查点。
+时间条表示评测的墙钟耗时。晋升记录和诊断文件修改时间单独标点，缺失的阶段或 Agent 活动保留空白。
+指定该目录也会读取匹配的项目活动和通过 SHA-256 校验的本地源码快照。报告可能包含完整源码，导出前请确认分享范围。省略该参数时不会访问项目目录。
+
+可通过 `/#dag` 直接打开演进图，或用 `/#timeline` 打开时间线。演进图默认显示已晋升版本的源码，无可用源码时回退到最近可读版本。
+没有登记策略和继承关系时，蓝色虚线连接源码相似的早期版本，供 Diff 对比。虚线不写入版本谱系，也不参与性能排名。
+
+### 实时性能明细和硬件利用率
+
+`harness-tracer whitebox whitebox.json --live --profile-dir /path/to/profiles` 启动后打开 `/#performance/hardware`。原有的 `/#hardware` 链接仍然有效。离线报告也支持 `--profile-dir`。每个子目录放一次单 Kernel 采集的 `PipeUtilization.csv` 或 `profile.tar.gz`，可附带 `OpBasicInfo.csv`、`Memory.csv`、`L2Cache.csv` 和同目录的 `probe.json`、`summary.json`。没有流水线 CSV 时可读取 `summary.json` 的 `active_pct` 百分数。未指定目录时只使用白盒内已有的 PMU 数据，不扫描项目或触发设备采集。
+
+实时预览的「性能分析」在图表下方提供两张表。
+
+- 「性能明细」每个版本和 Shape 一行。加速比取同轮候选与基线耗时比中位数的倒数。没有配对数据时使用同口径参照耗时除以当前耗时。综合加速比取各 Shape 加速比的几何平均，局部试验或覆盖不足时留空。点击表头排序，悬停 MFLOP 和 MB 查看计算过程。
+- 「硬件利用率」每次采集一行，独立列出 AIC 和 AIV 的流水线、主存读写带宽和 L2 命中率。点击列名排序。悬停数值查看来源、有效块数和范围，悬停版本、Shape 或 Kernel 查看采集标识、设备和源码信息。
+
+各流水线活跃率为有效块的 `*_ratio` 均值乘 100，有块数信息时要求覆盖完整。各流水线可能同时活跃，不能求和或直接当作 MFU。缺值和纯指令时间线保留为未采集。外部记录仅凭唯一匹配的源码 SHA-256 标注版本，不参与评测或排名。实时模式也会刷新晚于评测到达的采集记录。
+
+### 复用 Roofline 的计算量和流量说明
+
+在坐标说明或预算表中悬停或用 Tab 聚焦带点线的 MFLOP 和 MB 数值，按 Esc 关闭说明。1 MFLOP = 1,000,000 FLOP，1 MB = 1,000,000 B。
+
+其他任务可在白盒 Roofline 点的 `response.result.input_evidence` 中为 `ops` 和 `bytes_moved` 提供说明。下面是 M=4、N=5、K=6 的 BF16 GEMM 示例，假设 A、B 各读一次，C 写一次。
+
+```json
+{
+  "inputs": {"ops": 240, "bytes_moved": 148},
+  "input_evidence": {
+    "ops": {
+      "formula": "2MNK",
+      "terms": [{"label": "GEMM", "factors": [2, 4, 5, 6]}]
+    },
+    "bytes_moved": {
+      "kind": "estimated",
+      "formula": "2 × (MK + KN + MN)",
+      "terms": [
+        {"label": "读 A", "factors": [4, 6, 2]},
+        {"label": "读 B", "factors": [6, 5, 2]},
+        {"label": "写 C", "factors": [4, 5, 2]}
+      ],
+      "note": "未计缓存失效造成的重复读取"
+    }
+  }
+}
+```
+
+`formula`、`scope`、`substitution`、`note` 和 `source` 均按纯文本展示。每个分项有名称 `label` 和非负整数因子 `factors`，也可直接给出以 FLOP 或 B 为单位的整数 `value`。查看器逐项相乘再求和，只有合计与输入总量完全一致才展示拆解。公式文本不会被执行，校验只覆盖数值分项。
+
+若导出器只保留模型的数值和来源，可将含 `terms` 的同一份 `input_evidence` 放在白盒 `case.shape` 中，用于同一用例的多个版本。查看器也兼容 `result.byte_breakdown` 或 `inputs.layer_bytes` 的分项映射。缺少依据时只做单位换算。旧版 KDA H12 记录仅在项目、来源、长度及总量符合已知模型时补充估算公式。
+
 ### 实时预览与离线分析
 
 仅安装复盘技能时，在算子工作区用以下命令生成报告。将脚本路径替换为宿主实际安装位置。
@@ -48,13 +100,13 @@ python3 -I "$review" --project decode --live
 python3 -I "$review" --project decode --whitebox | harness-tracer whitebox - --output report.html
 ```
 
-实时预览时打开终端输出的本机网址，浏览器自动跟随快照，Ctrl+C 结束。离线 HTML 固定在生成时的状态。有性能数据时默认打开性能分析，存在可用的 Roofline 数据时优先展示 Roofline。
+实时预览时打开终端输出的本机网址，浏览器自动跟随快照，Ctrl+C 结束。离线 HTML 固定在生成时的状态。演进图按版本排列。
 
-打开「性能分析」，四个视图共享分组和 Shape 筛选。版本演进、Roofline 和资源分解可按单次评测勾选轮次。已有确认标注时可选「仅确认轮」。历史用途已知时可以在复盘命令中重复添加 `--role EVAL_ID=confirmation`。运行名不作为用途证据。性能矩阵保留原始评测。候选详情中的「Roofline」直接定位到当前 C，保留可比的参照版。离线链接可在 HTML 路径后附加下表中的片段。
+离线报告的「性能分析」中，四个视图共享分组和 Shape 筛选。版本演进、Roofline 和资源分解可按单次评测勾选轮次。已有确认标注时可选「仅确认轮」。历史用途已知时可以在复盘命令中重复添加 `--role EVAL_ID=confirmation`。运行名不作为用途证据。评测记录保留原始测量。候选详情中的「Roofline」直接定位到当前 C，保留可比的参照版。离线链接可在 HTML 路径后附加下表中的片段。
 
 | 视图 | 链接片段 | 读法 |
 | --- | --- | --- |
-| 性能矩阵 | `#performance/matrix` | 每次评测一行。点击候选回到演进图。筛选用例后不重算整组排名。 |
+| 评测记录 | `#performance/matrix` | 每次评测一行。点击候选回到演进图。筛选用例后不重算整组排名。 |
 | 版本演进 | `#performance/trend` | 分开查看不同基线代次、计时方式和评测资格。每个 C 按用例取各轮配对比或各轮延迟中位数的中位数。逐项最佳可能来自不同 C，不能替代晋升记录。 |
 | Roofline | `#performance/roof` | 在双对数图、版本轨迹和逐项延迟之间切换。拖框放大，双击还原，单击锁定。密集处可从「邻近点」选择。 |
 | 资源分解 | `#performance/resources` | 默认由运算量、流量与峰值推算计算和访存预算。模型下界取各项预算的最大值。BWU 和 MFU 表示相对吞吐率，不能单凭比例判定实际瓶颈。 |

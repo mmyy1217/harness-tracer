@@ -15,7 +15,8 @@ function comparisonPicker(id, oh) {
   if (original && DAG.attempts.some(a=>a.id===original)) ids.unshift(original);
   if (!ids.length) return '';
   const choice = comparisonBase(id)?.id;
-  const hint = viewerText('默认对比配对基线和代码父版本，无父版本时对比 C0。选择 C0 沿用配对计时。',
+  const peer=oh.comparison_edges?.find(e=>e.target===id)?.source;
+  const hint = peer ? viewerText('默认 Diff 对比相似源码，不代表继承','Default Diff compares similar snapshots, not ancestry') : viewerText('默认对比配对基线和代码父版本，无父版本时对比 C0。选择 C0 沿用配对计时。',
     'Default: paired timing and parent Diff, falling back to C0. C0 uses paired timing.');
   return `<label class="compare-picker" title="${hint}"><span>${viewerText('对比','Compare')}</span>
     <select data-compare="${esc(id)}" aria-label="${viewerText('选择对比版本','Comparison version')}">
@@ -145,7 +146,8 @@ function loadComparisonCode(attempt) {
 function effectiveCodeBase(att,oh) {
   const start = oh?.baseline_view?.paired?.[att?.id];
   // Portable snapshots supply complete files, not pre-rendered per-file patches.
-  const parent = oh?.candidates?.[att?.id]?.diff_base_id;
+  const parent = oh?.candidates?.[att?.id]?.diff_base_id ||
+    oh?.comparison_edges?.find(e=>e.target===att?.id && e.type==='snapshot_compare')?.source;
   const recorded = parent && parent !== att.id && DAG.attempts.find(a => a.id === parent);
   // A comparison fallback is not a code_from edge.
   return att && (comparisonBase(att.id) || recorded || (start && !(DAG.edges || []).some(e =>
@@ -177,6 +179,17 @@ function comparisonFiles(att,oh) {
     return result;
   }
   const left=index(base), right=index(att);
+  // The same entry may move from src/original to the candidate package.
+  if (oh.comparison_edges?.some(e=>e.source===base.id && e.target===att.id)) {
+    const byName = new Map([...left.keys()].map(p=>[p.split('/').pop(),p]));
+    for (const path of right.keys()) {
+      const old=byName.get(path.split('/').pop());
+      if (old && old!==path && !left.has(path)) {
+        left.set(path,left.get(old));
+        left.delete(old);
+      }
+    }
+  }
   const original=oh.baseline_view?.originals?.[base.id];
   if (original) {
     const entry=original.entry;

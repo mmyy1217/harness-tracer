@@ -1,0 +1,13 @@
+.hw-section [hidden] { display: none !important }
+.hw-section .rf-title { gap: 8px 16px }
+.hw-section .rf-title > span { min-width: 0; overflow-wrap: anywhere }
+.hw-section .rf-table :is(th,td) { padding: 6px 10px }
+.hw-section .rf-table :is(th,td):nth-child(2),
+.hw-table :is(th,td):nth-child(3), .hw-table :is(th,td):last-child { text-align: left }
+.hw-table tbody tr { cursor: default }
+.hw-table td[title] { cursor: help }
+.hw-table small { color: var(--muted) }
+.hw-table td:first-child { box-shadow: 1px 0 var(--border) }
+.hw-table .rf-meter { min-width: 64px }
+.hw-warning { color: var(--day-amber) }
+.hw-section .rf-table [data-jump-attempt] { color: var(--day-blue); padding: 0; background: none; border: none }

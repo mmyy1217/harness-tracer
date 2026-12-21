@@ -3,10 +3,10 @@
 const trajectory = {query:'', selected:null, top:0, left:0, zoom:1, mode:'wall', grouping:'activity', collapsed:new Set(), range:null};
 
 // Input rows are ordered by start time. Clip before unioning overlapping intervals.
-function trajectoryCoverage(rows, lo, hi, lane) {
+function trajectoryCoverage(rows, lo, hi, lane, includeWindows=false) {
   let end=lo, total=0;
   for (const r of rows) {
-    if ((lane!=null && r.lane!==lane) || r.e.admitted_at || r.e.reserved_at || r.e.intent_at) continue;
+    if ((lane!=null && r.lane!==lane) || (r.e.evaluationWindow && (!includeWindows || !r.e.ended_at)) || r.e.admitted_at || r.e.reserved_at || r.e.intent_at) continue;
     const a=Math.max(end,r.start), b=Math.min(hi,r.end);
     if (b>a) { total+=b-a; end=b; }
   }
@@ -153,7 +153,11 @@ function trajectoryEvents(evidence, tl) {
   }
   for (const e of tl.session_evidence?.spans || []) add(e,2,e.label,null,'session');
   for (const e of tl.knowledge_activity || []) add(e,3,e.title || e.card || e.query || e.kind,null,'legacy-utc');
-  for (const e of tl.lifecycle_events || []) add(e,8,e.label,null,'coordinator');
+  for (const e of tl.lifecycle_events || []) {
+    const label=e.operation==='promote' ? (e.promoted ? tr('版本晋升','Promoted') : tr('晋升检查','Promotion check'))+' · '+e.run :
+      e.operation==='artifact' ? tr('文件修改时间','File mtime')+' · '+e.run+' · '+e.label : e.label;
+    add(e,8,label,null,'coordinator');
+  }
   for (const r of tl.runs || []) {
     const domain = r.coordinator_clock_domain || 'coordinator';
     if (r.admitted_at || r.ended_at || !r.phase_spans?.length) add(r,8,r.run_id,r,domain);
@@ -167,14 +171,29 @@ function trajectoryEvents(evidence, tl) {
     }
   }
   for (const e of measurements.rows || []) {
-    const domain=clocks.get(e.evaluation_id) || e.phase_trace?.clock_domain;
+    const domain=clocks.get(e.evaluation_id) || e.phase_trace?.clock_domain || 'legacy-utc';
     const label=[e.diagnostic && tr("诊断","Diagnostic"),e.diagnostic,e.evaluation_kind,e.run,e.timing_mode].filter(Boolean).join(' · ');
-    if (e.started_at) add({at:e.started_at,operation:'evaluation_start',run:e.run,evaluation_kind:e.evaluation_kind,evaluation_id:e.evaluation_id,candidate_id:e.candidate_id},
-      8,tr('评测开始','Evaluation started')+' · '+label,null,domain);
-    if (e.complete) add({...e,at:e.recorded_at,started_at:undefined,
+    const identity={run:e.run,evaluation_kind:e.evaluation_kind,evaluation_id:e.evaluation_id,candidate_id:e.candidate_id};
+    const start=e.started_at || (e.evaluation_kind==='evaluation_start' && !e.complete ? e.recorded_at : null);
+    const a=Date.parse(start), b=Date.parse(e.recorded_at);
+    const finished=e.complete && Number.isFinite(b) && b>=a;
+    const pending=!e.complete && e.evaluation_kind==='evaluation_start' && Number.isFinite(a);
+    if (Number.isFinite(a)) {
+      const interval=finished ? {ended_at:e.recorded_at,duration_s:(b-a)/1000} : {};
+      add({...identity,...interval,started_at:start,evaluationWindow:true,
+        pending,operation:finished?'evaluation_window':'evaluation_start',status:pending?'end_unknown':''},
+        8,(finished?tr('评测墙钟耗时','Evaluation wall time'):tr('评测开始','Evaluation started'))+' · '+label,null,domain);
+    }
+    for (const point of e.case_checkpoints || []) {
+      add({...identity,at:point.at,case_id:point.case,operation:'case_checkpoint',line:point.line,id:e.evaluation_id+':case:'+point.line},
+        9,tr('用例记录','Case checkpoint')+' · '+point.case+' · '+e.run,null,domain);
+    }
+    if (e.complete || (!Number.isFinite(a) && Number.isFinite(b))) add({...e,at:e.recorded_at,started_at:undefined,
       status:e.ok===false?'failed':e.ok===true?'completed':''},9,label,null,domain);
   }
   for (const e of measurements.rooflines || []) {
+    // Model projections have no independent event timestamp.
+    if (!e.at && !e.recorded_at && !e.started_at && e.response?.result?.declared) continue;
     const status = e.response?.ok === false ? 'failed' : e.response?.ok === true ? 'completed' : e.status;
     add({...e,status},6,'Roofline · '+(e.arguments?.case || e.run),null,'legacy-utc');
   }
@@ -244,14 +263,26 @@ function toolTranscript(detail,r) {
 
 function showTrajectory(el, evidence, tl={}) {
   const t = trajectory, tr = viewerText, lang = state.language;
-  if (t.source === evidence && t.lang === lang && el.querySelector('.traj-list')) return;
+  if (t.source === evidence && t.lang === lang && el.querySelector('.traj-list') && !t.clock) return;
   const editing = document.activeElement === el.querySelector('.traj-nav input');
   const cursor = editing && document.activeElement.selectionStart;
   t.source = evidence;
   t.lang = lang;
   t.observer?.disconnect();
   state.tlAxis = null;
+  clearInterval(t.clock);
+  t.clock=null;
   const events = trajectoryEvents(evidence,tl);
+  const pending=LIVE_API ? events.filter(r=>r.e.pending && r.e.evaluationWindow) : [];
+  function advance() {
+    const now=Date.now();
+    for (const r of pending) {
+      r.end=Math.max(r.start,now);
+      r.result=tr('待结束记录','Pending');
+      r.elapsed=fmtDur((r.end-r.start)/1000);
+    }
+  }
+  advance();
   const bands=turnBands(events);
   const modes = {wall:tr('统一时间','Wall time'),duration:tr('分时钟域','By clock'),calls:tr('顺序','Order')};
   const groups = {activity:tr('活动类型','Activity'),strategy:tr('策略 N','Strategy N'),candidate:tr('候选 C','Candidate C')};
@@ -307,6 +338,9 @@ function showTrajectory(el, evidence, tl={}) {
     if (r.lane<4 || r.lane===10) return r.name;
     if (t.grouping==='strategy') return r.strategy ? (r.strategyTitle || r.strategy) : tr('未关联策略','No linked strategy');
     if (t.grouping==='candidate') return r.version || r.task || tr('未关联候选','No linked candidate');
+    if (r.e.operation==='artifact') return tr('诊断文件','Artifacts');
+    if (r.e.operation==='promote') return tr('晋升','Promotion');
+    if (r.e.operation==='case_checkpoint') return tr('用例','Cases');
     if (r.lane===8 || r.lane===9) return tr('评测','Evaluation');
     return r.name;
   }
@@ -434,7 +468,9 @@ function showTrajectory(el, evidence, tl={}) {
     nav.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===t.mode)));
     nav.querySelector('small').textContent = [shared() && domainCount>1 ? domainCount+tr(' 个时钟域 · 跨域未校准',' clocks · uncalibrated across clocks') : axes.size>1 ? axes.size+tr(' 个独立时钟域',' independent clocks') : '',
       ordered()?tr('等宽 · 按列表顺序','Equal spacing · list order'):!shared() && plot.some(r=>r.uncertainty!=null) ? tr('已校准','Calibrated') : '',
-      tr('工具','Tools')+' '+plot.filter(r=>r.lane===2).length].filter(Boolean).join(' · ');
+      plot.some(r=>r.lane===2) ? tr('工具','Tools')+' '+plot.filter(r=>r.lane===2).length :
+        plot.some(r=>r.e.evaluationWindow) ? tr('评测墙钟时间','Evaluation wall time') :
+        plot.length && plot.every(r=>r.start===r.end) ? tr('仅有时间点','Timestamps only') : ''].filter(Boolean).join(' · ');
   }
   const width = ()=>Math.max(1,(map.clientWidth-left-18)*t.zoom);
   const xPos = (ms,axis)=>left+6+(ms-axis.min)/axis.span*width()-map.scrollLeft;
@@ -574,7 +610,10 @@ function showTrajectory(el, evidence, tl={}) {
             ctx.beginPath();ctx.moveTo(x,top+4);ctx.lineTo(x+4,top+10);
             ctx.lineTo(x,top+16);ctx.lineTo(x-4,top+10);ctx.fill();
           } else ctx.fillRect(x,top+pad,Math.max(ordered()?1:4,right-x-1),lineHeight-2*pad);
-          if(!tools && right-x>66){ctx.fillStyle='#162331';ctx.fillText(r.name+' '+(r.e.case_id||''),x+4,top+14,right-x-8);}
+          if(!tools && right-x>66){
+            const caption=r.e.evaluationWindow && !ordered() ? [r.task,r.e.pending ? tr('待结束记录','Pending') : fmtDur(r.e.duration_s)].join(' · ') : r.name+' '+(r.e.case_id||'');
+            ctx.fillStyle='#162331';ctx.fillText(caption,x+4,top+14,right-x-8);
+          }
           if(r===selected || related.has(r)){ctx.strokeStyle=r===selected?'#529dff':'#37cfbb';ctx.lineWidth=2;ctx.strokeRect(x-1,top+1,right-x+1,lineHeight-2);}
           hits.push({x,right,y:top,height:lineHeight,i});
         }
@@ -613,7 +652,9 @@ function showTrajectory(el, evidence, tl={}) {
     summary.classList.toggle('selected',Boolean(axis));
     const info=summary.querySelector('span');
     if(!axis) {
-      info.textContent=tr('拖动框选 · 点击空白取消 · 双击选区放大 · Shift 拖动平移 · 滚轮缩放 · Esc 全览',
+      const receiptsOnly=plot.some(r=>r.e.evaluationWindow) && !plot.some(r=>r.section==='Agent');
+      info.textContent=(receiptsOnly ? tr('未采集 Agent 活动，空白不代表空闲。','No agent activity captured. Blank time does not imply idle time. ') : '')+
+        tr('拖动框选 · 点击空白取消 · 双击选区放大 · Shift 拖动平移 · 滚轮缩放 · Esc 全览',
         'Drag to select · Click empty space to clear · Double-click to zoom · Shift-drag to pan · Wheel to zoom · Esc to fit');
     } else {
       const {lo,hi}=range;
@@ -632,7 +673,10 @@ function showTrajectory(el, evidence, tl={}) {
           if(ms>0)parts.push(name+' '+fmtDur(ms/1000));
         }
         // Inferred context never changes measured coverage.
-        const gaps=Math.max(0,hi-lo-trajectoryCoverage(matches,lo,hi));
+        const covered=trajectoryCoverage(matches,lo,hi,null,true);
+        const wall=trajectoryCoverage(matches.filter(r=>r.e.evaluationWindow),lo,hi,null,true);
+        if(wall>0)parts.push(tr('评测覆盖 ','Evaluation coverage ')+fmtDur(wall/1000));
+        const gaps=Math.max(0,hi-lo-covered);
         parts.push(tr('未直接观测 ','Not directly observed ')+fmtDur(gaps/1000));
       }
       const ids=[...new Set(matches.map(r=>r.version?.split(' · ')[0]).filter(Boolean))];
@@ -715,7 +759,7 @@ function showTrajectory(el, evidence, tl={}) {
       return `<button class="traj-row" data-linked="${!!linked}" data-timeline-focus="${highlighted ? (highlighted.has(r)?'inside':'outside') : 'none'}" data-index="${i}" aria-pressed="${i===active}" style="top:${i*height}px;--lane:${r.color}">
         <span>${r.n}</span><time>${r.time}</time><b>${esc(r.name)}</b><span>${esc(r.description)}</span>
         <code>${esc(r.label.slice(0,512).replace(/\s+/g,' '))}</code><span class="${r.failed?'traj-failed':r.e.status==='completed'||r.e.exit_code===0?'traj-ok':''}">${esc(r.result)}</span>
-        <span>${r.e.duration_s != null ? esc(fmtDur(r.e.duration_s)) : ''}</span></button>`;
+        <span>${r.e.duration_s != null ? esc(fmtDur(r.e.duration_s)) : esc(r.elapsed || '')}</span></button>`;
     }).join('') || '<p>'+viewerText('没有匹配事件','No matching events')+'</p>';
   }
   function showLinks(r) {
@@ -898,6 +942,16 @@ function showTrajectory(el, evidence, tl={}) {
   input.oninput = () => { t.range=null; filter(0); };
   input.value = t.query;
   filter(t.top);
+  if (pending.length) t.clock=setInterval(()=>{
+    if (!map.isConnected || state.view!=='timeline') {
+      clearInterval(t.clock);
+      return;
+    }
+    if (state.liveDisconnected || !state.liveEnabled || drag || ordered()) return;
+    advance();
+    layout();
+    updateRange(list.scrollTop);
+  },1000);
   map.scrollLeft=t.left;map.scrollTop=t.scrollY || 0;draw();
   if (editing) {
     input.focus({preventScroll:true});

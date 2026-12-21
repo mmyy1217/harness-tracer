@@ -338,6 +338,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--output", type=Path, default=Path("index.html"))
     sp.add_argument("--meta", type=Path)
     sp.add_argument("--strategy-report", type=Path)
+    sp.add_argument("--profile-dir", type=Path, help="Read local device diagnostics from this directory")
+    sp.add_argument("--history-dir", type=Path, help="Read evaluation history, activity and matching source snapshots from this local harness project directory")
     sp.add_argument("--live", action="store_true")
     sp.add_argument("--port", type=int, default=0)
 

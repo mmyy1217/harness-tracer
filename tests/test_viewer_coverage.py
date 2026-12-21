@@ -108,11 +108,19 @@ assert.ok(!interrupted.id && !interrupted.strategy);
 const creation=events.find(e=>e.lane===3);
 assert.match(creation.search,/c6/);
 assert.match(creation.search,/n6/);
-const document={getElementById:()=>({clientWidth:1304,clientHeight:840,querySelector:()=>null})};
+const viewport={clientWidth:1304,clientHeight:840,querySelector:()=>null};
+const document={getElementById:()=>viewport};
 function applyTransform(){}
 state.bounds={minX:-200,maxX:1928,minY:0,maxY:900,mainCenter:300};
 fitGraph();
 assert.ok(state.tx-200*state.scale>=0 && state.tx+1928*state.scale<=1304);
+state.bounds={minX:0,maxX:1240,minY:0,maxY:260};
+for (const width of [890,460,320]) {
+  viewport.clientWidth=width;
+  fitGraph();
+  assert.ok(state.tx>=0 && state.tx+1240*state.scale<=width);
+  assert.ok(state.scale*1240>=width*.9);
+}
 """
     subprocess.run(["node"], input="const LIVE_API=null;\n" + "\n".join(parts) + checks, text=True, check=True)
 

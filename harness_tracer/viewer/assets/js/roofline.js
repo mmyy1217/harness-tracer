@@ -251,6 +251,27 @@ const rooflineView = (function(){
     return Array.isArray(pmu?.metrics)?pmu.metrics.filter(m=>text(m?.label) && Number.isFinite(m.value_pct) && m.value_pct>=0):[];
   }
   const bar=(label,value,width,color,title='')=>`<div class="rf-bar" title="${esc(title)}"><span>${esc(label)}</span><div><i style="width:${Math.min(100,Math.max(0,width))}%;background:${color}"></i></div><b>${esc(value)}</b></div>`;
+  function inputValue(p,key,table=false) {
+    const count=p.input[key];
+    if(!Number.isFinite(count) || count<0) return '—';
+    const value=table?fmt(count/1e6):compact(count/1e6);
+    const hint=rooflineData.inputExplanation(p,ctx.oh,key,value);
+    const unit=key==='ops'?'MFLOP':'MB';
+    return `<span class="rf-work" data-metric="${key}" tabindex="0" title="" aria-description="${esc(hint)}">${value}${table?'':' '+unit}</span>`;
+  }
+  function coordinates(p) {
+    const {ops,bytes_moved:bytes}=p.input;
+    const row=(name,formula,values,result)=>`<div title="${esc(formula)}"><b>${esc(name)}</b><span>${values ? values+' ≈ ' : ''}<strong>${esc(result)}</strong></span></div>`;
+    const work=inputValue(p,'ops');
+    const ridge=pos(p.peak)&&pos(p.bw);
+    return `<div class="rf-coordinates">`+
+      row(tr('拐点','Ridge'),tr('峰值算力 ÷ 峰值带宽','Peak compute / peak bandwidth'),
+        ridge ? rate(p.peak)+' ÷ '+bandwidth(p.bw) : '',ridge ? fmt(p.peak/p.bw)+' FLOP/B' : '—')+
+      row(tr('横轴','X'),tr('计算量 ÷ 访存量','Work / traffic'),
+        pos(ops)&&pos(bytes) ? work+' ÷ '+inputValue(p,'bytes_moved') : '',pos(p.x)?fmt(p.x)+' FLOP/B':'—')+
+      row(tr('纵轴','Y'),tr('计算量 ÷ 耗时','Work / latency'),
+        pos(ops)&&pos(p.duration) ? work+' ÷ '+compact(p.duration)+' μs' : '',rate(p.y))+'</div>';
+  }
   function inspector(p) {
     if(!p) return `<div class="pa-blank">${tr('没有匹配的用例','No matching cases')}</div>`;
     const {shape:s,series:v}=p;
@@ -286,7 +307,7 @@ const rooflineView = (function(){
       ${button('unpin','',ui.pin?tr('取消锁定 ×','Unpin ×'):tr('锁定','Pin'),!!ui.pin)}</div></div>
       ${picker}<div class="rf-readout" style="color:${style(v).color}"><span>${glyph(v)}${esc(v.label)}</span><strong>${fmt(p.duration)}<small> μs</small></strong>
         <b class="${p.eff>100?'rf-slower':''}">${pct(p.eff)} RF</b></div>
-      <div class="rf-units">${compact(p.x)} FLOP/B <i>·</i> ${rate(p.y)}</div>
+      ${coordinates(p)}
       <div class="rf-variants"><div><span>${tr('版本','Version')}</span><span>μs</span><span>Δ μs</span><span>${tr('达成率','Reach')}</span></div>${variant}</div>
       <div class="rf-mini"><strong>${tr('下界预算','Time budget')} · μs</strong><span>${pos(p.floor)?'max  '+compact(p.floor):tr('依据不全','Incomplete')}</span></div>${costs}
       ${p.eff>100?`<div class="rf-warning">${tr('超过下界模型，请核对流量、时钟与计时范围。','Above model ceiling. Check traffic, clocks and timing scope.')}</div>`:''}
@@ -310,7 +331,7 @@ const rooflineView = (function(){
         const n=c?.time_us;
         return row('resource'+i,name+' μs',n,`<span class="${p.floor&&n===p.floor?'rf-warm':''}">${fmt(n,3)}</span>`,c?.formula);
       });
-      return [shape,row('ops','MFLOP',input.ops,fmt(Number.isFinite(input.ops)?input.ops/1e6:null)),row('traffic',tr('流量 MB','Traffic MB'),input.bytes_moved,fmt(Number.isFinite(input.bytes_moved)?input.bytes_moved/1e6:null)),
+      return [shape,row('ops','MFLOP',input.ops,inputValue(p,'ops',true)),row('traffic',tr('流量 MB','Traffic MB'),input.bytes_moved,inputValue(p,'bytes_moved',true)),
         ...(ctx.hasWrites?[row('writes',tr('写入 MB','Written MB'),written,fmt(Number.isFinite(written)?written/1e6:null)),row('share',tr('写占比','Write %'),bandwidthShare,pct(bandwidthShare))]:[]),
         row('ai','FLOP/B',p.x,fmt(p.x)),...terms,row('limit',tr('限制项','Limit'),p.limit||'—'),floor];
     }
@@ -343,6 +364,10 @@ const rooflineView = (function(){
         [row('origin',tr('来源','Source'),p.samples.length>1?p.samples.map(q=>q.item.run).join(', '):p.p.series?.source||p.item.run||'—')])];
   }
   function table() {
+    const body=detailsTable();
+    return ctx.oh.hardware_profiles ? hardwareView.section(ctx.oh,body) : body;
+  }
+  function detailsTable() {
     const {visible,shapes,active}=ctx;
     const hasPMU=visible.some(p=>counters(p).length);
     if(!hasPMU && ui.table==='pmu') ui.table='compare';
@@ -645,6 +670,11 @@ const rooflineView = (function(){
       if(event.target.matches('.rf-root [data-rf]')) handle(event.target);
     });
     el.addEventListener('keydown',e=>{
+      if(e.key==='Escape' && part('work-tip')) {
+        e.stopPropagation();
+        hideTip();
+        return;
+      }
       if(e.key==='Enter'||e.key===' ') {
         const p=pointFor(e.target);
         if(p && e.target.closest('.rf-plot')) {e.preventDefault(); choosePoint(p);}
@@ -663,20 +693,34 @@ const rooflineView = (function(){
       part('tooltip')?.remove();
       hovered=null;
     }
-    function tipFor(p,target) {
+    function tipFor(p,target,work=null) {
       hideTip();
-      const rect=(target.closest('td')||target.closest('[data-rf-p]')).getBoundingClientRect();
+      const rect=(work || target.closest('td') || target.closest('[data-rf-p]')).getBoundingClientRect();
       const tip=document.createElement('div');
       tip.className='rf-tooltip';
-      tip.innerHTML=readout(p);
+      if(work) {
+        tip.classList.add('rf-work-tip');
+        tip.setAttribute('role','tooltip');
+        tip.textContent=work.getAttribute('aria-description');
+      } else tip.innerHTML=readout(p);
       root().append(tip);
       const x=Math.min(rect.right+12,innerWidth-tip.offsetWidth-9);
       const y=Math.max(7,Math.min(innerHeight-tip.offsetHeight-7,rect.top-tip.offsetHeight/2));
+      if(work && x<rect.right && rect.left<tip.offsetWidth+19) {
+        tip.style.left=Math.max(7,innerWidth-tip.offsetWidth-9)+'px';
+        tip.style.top=Math.max(7,rect.bottom+tip.offsetHeight+15<innerHeight ? rect.bottom+8 : rect.top-tip.offsetHeight-8)+'px';
+        return;
+      }
       tip.style.left=Math.max(7,x<rect.right?rect.left-tip.offsetWidth-12:x)+'px';
       tip.style.top=y+'px';
     }
     el.addEventListener('scroll',hideTip,true);
     function preview(event) {
+      const work=event.target.closest('.rf-work');
+      if(work && ctx && !brush && root()) {
+        tipFor(null,event.target,work);
+        return;
+      }
       if(!ctx || brush || !event.target.closest('.rf-root') || event.target.closest('.rf-detail')) return;
       const p=nearest(event);
       if(!p || hovered===p) return;
@@ -686,6 +730,10 @@ const rooflineView = (function(){
       if(!ui.pin) part('detail').innerHTML=inspector(p);
     }
     function leave(event) {
+      if(event.target.closest('.rf-work')) {
+        hideTip();
+        return;
+      }
       if(!hovered || !ctx || !root() || !event.target.closest('[data-rf-p]')) return;
       if(event.relatedTarget?.closest?.('[data-rf-p]') && !event.relatedTarget.closest('.rf-detail')) return;
       hideTip();

@@ -1273,7 +1273,7 @@ function renderHarnessCandidateDrawer(att, oh) {
             <span style="font-family:monospace;font-weight:700;color:var(--text-bright)">${esc(valStr)}</span>
             <span class="status-badge ${statusClass(ce.accuracy_status)}">acc:${esc(ce.accuracy_status)}</span>
             <span class="status-badge ${statusClass(ce.performance_status)}">perf:${esc(ce.performance_status)}</span>
-            <button type="button" class="oh-chip-btn teal" data-open-matrix-group="${esc(g.group_id)}">性能矩阵 →</button>
+            <button type="button" class="oh-chip-btn teal" data-open-matrix-group="${esc(g.group_id)}">性能明细 →</button>
           </div>
         </div>
         <div class="item-meta" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:4px">
@@ -1604,7 +1604,7 @@ function renderDrawer() {
               <span style="font-weight:700;color:var(--day-teal, #5eead4)">${esc(g.group_id)} · ${esc(formatGroupMetricName(g))}</span>
               <div style="display:flex;gap:6px;align-items:center">
                 <span style="font-family:monospace;font-weight:700;color:var(--text-bright)">${esc(valStr)}</span>
-                <button type="button" class="oh-chip-btn teal" data-open-matrix-group="${esc(g.group_id)}">查看性能矩阵 →</button>
+                <button type="button" class="oh-chip-btn teal" data-open-matrix-group="${esc(g.group_id)}">查看性能明细 →</button>
               </div>
             </div>
             <div class="item-meta">后端: <code>${esc(g.backend || '-')}</code> · 指标: <code>${esc(g.metric || '-')}</code> · 统计量: <code>${esc(g.statistic || '-')}</code> · 用例 (${(g.cases || []).length}): <code>${esc(caseIds || '-')}</code></div>

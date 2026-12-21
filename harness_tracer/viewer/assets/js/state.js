@@ -298,7 +298,10 @@ function timingStatusLabel(st) {
 function harnessTimelineData() {
   const oh = (typeof ohData === 'function') ? ohData() : (DAG && DAG.operator_harness);
   const tl = oh && oh.execution_timeline;
-  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.native_activity?.spans?.length || tl.native_activity?.markers?.length || tl.session_evidence?.spans?.length)) {
+  // Whitebox can carry evaluation receipts without any phase spans.
+  const timedRows = tl?.native_activity && !DAG.attempts?.some(a=>a.timeline?.length) &&
+    oh.tilelang_measurements?.rows?.some(r=>Number.isFinite(Date.parse(r.started_at || r.recorded_at)));
+  if (tl && tl.schema === 'agent-tracing/harness-timeline@1' && Array.isArray(tl.runs) && (timedRows || tl.runs.length > 0 || tl.knowledge_activity?.length || tl.lifecycle_events?.length || tl.missing_timeline_runs?.length || tl.native_activity?.spans?.length || tl.native_activity?.markers?.length || tl.session_evidence?.spans?.length)) {
     return tl;
   }
   return null;
