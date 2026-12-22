@@ -1,6 +1,52 @@
 // A shared wall-time ruler is visual only. Preserve the calibrated axis on
 // each event for coverage, provenance and per-clock inspection.
-const trajectory = {query:'', selected:null, top:0, left:0, zoom:1, mode:'wall', grouping:'activity', collapsed:new Set(), range:null};
+const trajectory = {query:'', selected:null, top:0, left:0, zoom:1, mode:'wall', fold:true, recent:null, grouping:'activity', collapsed:new Set(), range:null};
+
+// Fold only the display coordinate. Keep events, selection and coverage in
+// real milliseconds. Windows are sorted by start time and can overlap.
+function trajectoryScale(min,max,windows,fold) {
+  const gaps=[];
+  let end=min, saved=0;
+  if(fold) for(const r of windows) {
+    if(!Number.isFinite(r.x0)) continue;
+    if(r.x0-end>300000) {
+      const from=end, to=r.x0, x=from-min-saved;
+      // Retain a minute of display space and a reversible mapping inside it.
+      saved+=to-from-60000;
+      gaps.push({from,to,x,right:x+60000,saved});
+    }
+    end=Math.max(end,r.x1);
+  }
+  function convert(value,inverse) {
+    let a=0,b=gaps.length;
+    while(a<b) {
+      const m=(a+b)>>>1,g=gaps[m];
+      if((inverse?g.right:g.to)<=value) a=m+1;
+      else b=m;
+    }
+    const g=gaps[a];
+    if(g && value>(inverse?g.x:g.from)) {
+      return inverse ? g.from+(value-g.x)*(g.to-g.from)/60000 :
+        g.x+(value-g.from)*60000/(g.to-g.from);
+    }
+    const offset=min+(a?gaps[a-1].saved:0);
+    return inverse ? value+offset : value-offset;
+  }
+  return {gaps,span:max-min-saved,project:ms=>convert(ms,false),invert:x=>convert(x,true)};
+}
+
+function trajectoryGapLabel(gap) {
+  const seconds=Math.round((gap.to-gap.from)/1000);
+  const hours=Math.floor(seconds/3600);
+  return (hours?hours+'h':'')+Math.floor(seconds/60)%60+'m'+seconds%60+'s';
+}
+
+// A start receipt alone does not establish liveness. A heartbeat is optional
+// and scoped to this evaluation. Never turn it into a terminal receipt.
+function evaluationIsLive(e,now) {
+  const beat=Date.parse(e.heartbeat_at);
+  return e.pending && beat>=Date.parse(e.started_at) && beat<=now && now-beat<=60000;
+}
 
 // Input rows are ordered by start time. Clip before unioning overlapping intervals.
 function trajectoryCoverage(rows, lo, hi, lane, includeWindows=false) {
@@ -133,7 +179,8 @@ function trajectoryEvents(evidence, tl) {
       completed:tr('完成','Completed'),failed:tr('失败','Failed'),interrupted:tr('中断','Interrupted'),
       end_unknown:tr('结束未知','End unknown'),returned:tr('已返回','Returned')
     })[status] || status;
-    const key = JSON.stringify([clock,e.session_id,task,e.span_id || e.id || e.sequence || e.evaluation_id || e.job_id || label,lane, e.span_id ? null : at]);
+    const key = e.evaluationWindow && e.evaluation_id ? JSON.stringify(['evaluation',task,e.evaluation_id]) :
+      JSON.stringify([clock,e.session_id,task,e.span_id || e.id || e.sequence || e.evaluation_id || e.job_id || label,lane, e.span_id ? null : at]);
     const row = {e,lane,group,clock,axis,delta,uncertainty,key,description,label:label || '—',failed,result,
       color:failed ? '#e66f71' : colors[lane],name:turnEnd ? group : e.operation==='evaluation_start' ? tr('开始','Start') : names[lane],start:at+delta,
       end:(Number.isFinite(end) && end>=at ? end : at)+delta,task,id,version,strategy:strategy?.id || owner,
@@ -177,11 +224,12 @@ function trajectoryEvents(evidence, tl) {
     const start=e.started_at || (e.evaluation_kind==='evaluation_start' && !e.complete ? e.recorded_at : null);
     const a=Date.parse(start), b=Date.parse(e.recorded_at);
     const finished=e.complete && Number.isFinite(b) && b>=a;
-    const pending=!e.complete && e.evaluation_kind==='evaluation_start' && Number.isFinite(a);
+    const pending=!e.complete && Number.isFinite(a);
     if (Number.isFinite(a)) {
       const interval=finished ? {ended_at:e.recorded_at,duration_s:(b-a)/1000} : {};
       add({...identity,...interval,started_at:start,evaluationWindow:true,
-        pending,operation:finished?'evaluation_window':'evaluation_start',status:pending?'end_unknown':''},
+        pending,heartbeat_at:e.heartbeat_at,operation:finished?'evaluation_window':'evaluation_start',
+        status:finished?(e.ok===false?'failed':e.evaluation_terminal==='interrupted'?'interrupted':'completed'):'end_unknown'},
         8,(finished?tr('评测墙钟耗时','Evaluation wall time'):tr('评测开始','Evaluation started'))+' · '+label,null,domain);
     }
     for (const point of e.case_checkpoints || []) {
@@ -273,13 +321,21 @@ function showTrajectory(el, evidence, tl={}) {
   clearInterval(t.clock);
   t.clock=null;
   const events = trajectoryEvents(evidence,tl);
-  const pending=LIVE_API ? events.filter(r=>r.e.pending && r.e.evaluationWindow) : [];
+  const windows=events.filter(r=>r.e.evaluationWindow);
+  const pending=windows.filter(r=>r.e.pending);
+  const hasAgent=events.some(r=>r.section==='Agent');
+  const live=()=>LIVE_API && state.liveEnabled && !state.liveDisconnected;
+  const initial=t.recent==null && events.some(r=>Number.isFinite(r.start));
+  if(initial)t.recent=!!LIVE_API && !t.selected && !t.range;
   function advance() {
     const now=Date.now();
     for (const r of pending) {
-      r.end=Math.max(r.start,now);
-      r.result=tr('待结束记录','Pending');
-      r.elapsed=fmtDur((r.end-r.start)/1000);
+      const running=live() && evaluationIsLive(r.e,now);
+      r.end=running ? Math.max(r.start,now) : r.start;
+      r.e.status=running ? 'running' : 'end_unknown';
+      r.result=running ? tr('运行中','Running') : tr('结束未知','End unknown');
+      r.color=running ? '#49bd94' : '#d39a47';
+      r.elapsed=running ? fmtDur((r.end-r.start)/1000) : '';
     }
   }
   advance();
@@ -290,8 +346,11 @@ function showTrajectory(el, evidence, tl={}) {
     `<button data-mode="${key}">${name}</button>`).join('')}</div>
     <label>${tr('分组','Group')} <select data-group>${Object.entries(groups).map(([key,name])=>
       `<option value="${key}">${name}</option>`).join('')}</select></label><span class="traj-count"></span>
+    <button data-recent>${tr('最近 30 分钟','Latest 30 min')}</button>
+    <button data-fold></button>
     <button data-zoom="0.5">−</button><button data-zoom="0">${tr('全览','Fit')}</button><button data-zoom="2">+</button>
     <small></small><input type="search" placeholder="${tr('搜索策略、版本、指令或用例','Search strategy, version, command or case')}"></div>
+    ${!hasAgent && events.length ? `<div class="traj-nav traj-notice"><span>${tr('未采集 Agent 活动，当前仅有 Harness 记录。空白不代表空闲。','No Agent activity captured. Harness records only. Blank time does not imply idle time.')}</span></div>` : ''}
     <div class="traj-map"><div><canvas></canvas></div></div>
     <div class="traj-range"><span></span><button data-focus>${tr('放大选区','Zoom to range')}</button><button data-clear>${tr('清除','Clear')}</button></div>
     <div class="traj-list" tabindex="0"><div></div></div><div class="traj-split" role="separator" tabindex="0" aria-orientation="horizontal" hidden></div>
@@ -335,13 +394,17 @@ function showTrajectory(el, evidence, tl={}) {
   const shared=()=>t.mode==='wall';
   let domainCount=0;
   function groupName(r) {
+    if (r.lane===3) return tr('知识访问','Knowledge');
     if (r.lane<4 || r.lane===10) return r.name;
     if (t.grouping==='strategy') return r.strategy ? (r.strategyTitle || r.strategy) : tr('未关联策略','No linked strategy');
     if (t.grouping==='candidate') return r.version || r.task || tr('未关联候选','No linked candidate');
     if (r.e.operation==='artifact') return tr('诊断文件','Artifacts');
-    if (r.e.operation==='promote') return tr('晋升','Promotion');
+    if (r.e.operation==='promote') return tr('版本晋升','Promotion');
     if (r.e.operation==='case_checkpoint') return tr('用例','Cases');
-    if (r.lane===8 || r.lane===9) return tr('评测','Evaluation');
+    if (r.lane===4) return tr('精度检查','Accuracy');
+    if (r.lane===5) return tr('性能测试','Benchmark');
+    if (r.lane===6) return r.e.phase==='profile' ? tr('硬件采集','Hardware profile') : r.name;
+    if (r.lane===8 || r.lane===9) return tr('评测任务','Evaluation');
     return r.name;
   }
   // Section headers keep the same height when their child lanes toggle.
@@ -359,7 +422,7 @@ function showTrajectory(el, evidence, tl={}) {
     domainCount=new Set(plot.filter(r=>Number.isFinite(r.start)).map(r=>r.axis)).size;
     for (const [i,r] of plot.entries()) {
       r.scale=null;
-      if (!ordered() && !Number.isFinite(r.start)) continue;
+      if (!ordered() && !Number.isFinite(r.start)) { r.x0=r.x1=NaN; continue; }
       const key=ordered() ? 'sequence' : shared() ? 'wall-time' : r.axis;
       r.x0=ordered()? i : r.start;
       r.x1=ordered()? i+1 : r.end;
@@ -394,7 +457,9 @@ function showTrajectory(el, evidence, tl={}) {
     };
     let previousSection;
     for (const axis of [...axes.values()].sort((a,b)=>priority(a)-priority(b))) {
-      axis.span = Math.max(ordered()?1:1000,axis.max-axis.min);
+      // Keep separate clock rulers and sequence order linear.
+      Object.assign(axis,trajectoryScale(axis.min,axis.max,plot,shared() && t.fold));
+      axis.span=Math.max(ordered()?1:1000,axis.span);
       axis.top=nextY();
       lanes.push({axis});
       const groups = [...axis.groups.values()].sort((a,b)=>Math.min(4,plot[a.indices[0]].lane)-Math.min(4,plot[b.indices[0]].lane));
@@ -466,6 +531,14 @@ function showTrajectory(el, evidence, tl={}) {
     map.style.height = Math.max(45,bottom+16)+'px';
     map.firstChild.style.height = Math.max(pitch,bottom)+'px';
     nav.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===t.mode)));
+    const wall=axes.get('wall-time');
+    const fold=nav.querySelector('[data-fold]'), recent=nav.querySelector('[data-recent]');
+    fold.hidden=recent.hidden=!wall;
+    const gaps=wall?.gaps || [];
+    fold.textContent=tr('折叠空档','Fold gaps')+(gaps.length?' · '+gaps.length:'');
+    fold.setAttribute('aria-pressed',String(t.fold));
+    fold.title=[tr('折叠超过 5 分钟的无记录区间，点击切换','Toggle gaps longer than 5 minutes'),
+      ...gaps.map(g=>fmtClock(g.from)+' – '+fmtClock(g.to)+' · '+trajectoryGapLabel(g))].join('\n');
     nav.querySelector('small').textContent = [shared() && domainCount>1 ? domainCount+tr(' 个时钟域 · 跨域未校准',' clocks · uncalibrated across clocks') : axes.size>1 ? axes.size+tr(' 个独立时钟域',' independent clocks') : '',
       ordered()?tr('等宽 · 按列表顺序','Equal spacing · list order'):!shared() && plot.some(r=>r.uncertainty!=null) ? tr('已校准','Calibrated') : '',
       plot.some(r=>r.lane===2) ? tr('工具','Tools')+' '+plot.filter(r=>r.lane===2).length :
@@ -473,9 +546,10 @@ function showTrajectory(el, evidence, tl={}) {
         plot.length && plot.every(r=>r.start===r.end) ? tr('仅有时间点','Timestamps only') : ''].filter(Boolean).join(' · ');
   }
   const width = ()=>Math.max(1,(map.clientWidth-left-18)*t.zoom);
-  const xPos = (ms,axis)=>left+6+(ms-axis.min)/axis.span*width()-map.scrollLeft;
+  const xPos = (ms,axis)=>left+6+axis.project(ms)/axis.span*width()-map.scrollLeft;
   let bandHits=[];
   function draw() {
+    nav.querySelector('[data-recent]').setAttribute('aria-pressed',String(!!t.recent && shared()));
     const w=map.clientWidth,h=map.clientHeight,d=window.devicePixelRatio||1;
     if (!w || !h) return;
     const full = Math.ceil(left+width()+18)+'px';
@@ -506,7 +580,16 @@ function showTrajectory(el, evidence, tl={}) {
       }
       const minStep=100*axis.span/width();
       const step=ordered()?Math.max(1,Math.ceil(minStep)):[1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,15000,30000,60000,120000,300000,600000,1800000,3600000].find(n=>n>=minStep) || Math.ceil(minStep/3600000)*3600000;
-      for(let tick=Math.ceil((axis.min+map.scrollLeft/width()*axis.span)/step)*step;tick<=axis.max;tick+=step){
+      // Jump over compressed intervals even when zoomed to millisecond ticks.
+      const start=axis.invert(map.scrollLeft/width()*axis.span);
+      let gapIndex=0;
+      for(let tick=Math.ceil(start/step)*step;tick<=axis.max;tick+=step){
+        while(gapIndex<axis.gaps.length && axis.gaps[gapIndex].to<=tick) gapIndex++;
+        const next=axis.gaps[gapIndex];
+        if(next && tick>=next.from) {
+          tick=Math.ceil(next.to/step)*step-step;
+          continue;
+        }
         const x=xPos(tick,axis);
         if(x>w)break;
         const stamp=ordered() ? '#'+(tick+1) : fmtClock(tick)+(step<1000 ? '.'+String(new Date(tick).getMilliseconds()).padStart(3,'0') : '');
@@ -514,6 +597,26 @@ function showTrajectory(el, evidence, tl={}) {
         ctx.fillStyle='#8a97ac28';
         ctx.fillRect(x,y+pitch,1,Math.max(0,gridBottom-y-pitch));
         ctx.fillStyle=muted;
+      }
+      let lastLabel=left;
+      for(const gap of axis.gaps) {
+        const a=Math.max(left,xPos(gap.from,axis)),b=Math.min(w,xPos(gap.to,axis));
+        if(b<=a)continue;
+        const size=Math.max(3,b-a);
+        ctx.fillStyle='#d19a4126';
+        ctx.fillRect(a,y,size,Math.max(0,gridBottom-y));
+        const duration=trajectoryGapLabel(gap);
+        const caption='// '+duration, labelWidth=caption.length*7+6;
+        const x=Math.max(left,Math.min(w-labelWidth,(a+b-labelWidth)/2));
+        if(x>=lastLabel) {
+          ctx.fillStyle=getComputedStyle(el).backgroundColor;
+          ctx.fillRect(x,y,labelWidth,pitch);
+          ctx.fillStyle=ink;
+          ctx.fillText(caption,x+3,y+14);
+          lastLabel=x+labelWidth;
+        }
+        bandHits.push({x:a,right:a+size,y,height:gridBottom-y,title:
+          tr('已折叠无记录区间 ','Folded gap ')+fmtClock(gap.from)+' – '+fmtClock(gap.to)+' · '+duration});
       }
     }
     function drawBands(track,top,size,mini) {
@@ -611,7 +714,7 @@ function showTrajectory(el, evidence, tl={}) {
             ctx.lineTo(x,top+16);ctx.lineTo(x-4,top+10);ctx.fill();
           } else ctx.fillRect(x,top+pad,Math.max(ordered()?1:4,right-x-1),lineHeight-2*pad);
           if(!tools && right-x>66){
-            const caption=r.e.evaluationWindow && !ordered() ? [r.task,r.e.pending ? tr('待结束记录','Pending') : fmtDur(r.e.duration_s)].join(' · ') : r.name+' '+(r.e.case_id||'');
+            const caption=r.e.evaluationWindow && !ordered() ? [r.task,r.e.pending ? r.result : fmtDur(r.e.duration_s)].join(' · ') : r.name+' '+(r.e.case_id||'');
             ctx.fillStyle='#162331';ctx.fillText(caption,x+4,top+14,right-x-8);
           }
           if(r===selected || related.has(r)){ctx.strokeStyle=r===selected?'#529dff':'#37cfbb';ctx.lineWidth=2;ctx.strokeRect(x-1,top+1,right-x+1,lineHeight-2);}
@@ -634,7 +737,9 @@ function showTrajectory(el, evidence, tl={}) {
       ctx.restore();
     }
   }
-  map.onscroll=()=>{t.left=map.scrollLeft;t.scrollY=map.scrollTop;
+  map.onscroll=()=>{
+    if(t.recent && map.scrollLeft<t.left-2)t.recent=false;
+    t.left=map.scrollLeft;t.scrollY=map.scrollTop;
     if(!drawFrame)drawFrame=requestAnimationFrame(()=>{drawFrame=null;draw();});};
   let highlighted = null;
   function updateRange(top) {
@@ -652,8 +757,8 @@ function showTrajectory(el, evidence, tl={}) {
     summary.classList.toggle('selected',Boolean(axis));
     const info=summary.querySelector('span');
     if(!axis) {
-      const receiptsOnly=plot.some(r=>r.e.evaluationWindow) && !plot.some(r=>r.section==='Agent');
-      info.textContent=(receiptsOnly ? tr('未采集 Agent 活动，空白不代表空闲。','No agent activity captured. Blank time does not imply idle time. ') : '')+
+      const unknown=plot.filter(r=>r.e.evaluationWindow && r.e.status==='end_unknown').length;
+      info.textContent=(unknown ? unknown+tr(' 条评测结束未知 · ',' evaluations with unknown end · ') : '')+
         tr('拖动框选 · 点击空白取消 · 双击选区放大 · Shift 拖动平移 · 滚轮缩放 · Esc 全览',
         'Drag to select · Click empty space to clear · Double-click to zoom · Shift-drag to pan · Wheel to zoom · Esc to fit');
     } else {
@@ -703,15 +808,32 @@ function showTrajectory(el, evidence, tl={}) {
     t.left=map.scrollLeft;
     draw();
   }
+  // End at the latest observation, even when inspecting a historical run.
+  function recent(scrollList=false) {
+    const axis=axes.get('wall-time');
+    if(!axis)return;
+    t.recent=true;
+    const start=Math.max(axis.min,axis.max-30*60000);
+    const span=axis.project(axis.max)-axis.project(start);
+    zoomTo(axis.span/Math.max(1000,span),1,map.clientWidth-left-18);
+    if(scrollList) {
+      const last=rows.findLastIndex(r=>Number.isFinite(r.start));
+      t.top=list.scrollTop=Math.max(0,(last+1)*height-list.clientHeight);
+      paint(true);
+    }
+  }
   function zoomByFactor(factor,anchor=(map.clientWidth-left-18)/2) {
+    t.recent=false;
     zoomTo(t.zoom*factor,(map.scrollLeft+anchor)/width(),anchor);
   }
   function focusInterval(axis,lo,hi,minimum) {
-    const center=((lo+hi)/2-axis.min)/axis.span;
-    zoomTo(axis.span/Math.max(minimum,(hi-lo)*1.5),center,(map.clientWidth-left-18)/2);
+    t.recent=false;
+    const a=axis.project(lo),b=axis.project(hi);
+    zoomTo(axis.span/Math.max(minimum,(b-a)*1.5),(a+b)/2/axis.span,(map.clientWidth-left-18)/2);
   }
   function reset() {
     drag=null;
+    t.recent=false;
     map.scrollTop=0;
     t.range=null;
     t.selected=null;
@@ -729,9 +851,28 @@ function showTrajectory(el, evidence, tl={}) {
     if(active>=0)select(active,false,false);
   };
   nav.onclick=e=>{
+    if(e.target.hasAttribute('data-recent')) {
+      t.range=null;
+      updateRange(list.scrollTop);
+      recent(true);
+      return;
+    }
+    if(e.target.hasAttribute('data-fold')) {
+      const before=axes.get('wall-time');
+      const center=before.invert((map.scrollLeft+(map.clientWidth-left-18)/2)/width()*before.span);
+      t.fold=!t.fold;
+      layout();
+      const after=axes.get('wall-time');
+      if(t.recent)recent();
+      else if(t.zoom>1)zoomTo(t.zoom,after.project(center)/after.span,(map.clientWidth-left-18)/2);
+      updateRange(list.scrollTop);
+      return;
+    }
     const mode=e.target.dataset.mode;
     if(mode && mode!==t.mode){
       t.mode=mode;
+      t.recent=false;
+      t.zoom=1;
       t.range=null;
       map.scrollTop=map.scrollLeft=0;
       layout();
@@ -808,6 +949,7 @@ function showTrajectory(el, evidence, tl={}) {
         r.time==='—' ? tr('未记录时间','Untimed') : ''].filter(Boolean).join(' · ')+'\n'+JSON.stringify(e,null,2);
       showLinks(r);
       if(reveal && r.scale) {
+        t.recent=false;
         const x=xPos(r.x0,r.scale);
         if(x<left || x>map.clientWidth-10) map.scrollLeft+=x-(map.clientWidth+left)/2;
         if(r.y<map.scrollTop+pitch || r.y>map.scrollTop+map.clientHeight-pitch) map.scrollTop=r.y-map.clientHeight/2;
@@ -832,7 +974,7 @@ function showTrajectory(el, evidence, tl={}) {
   let drag, moved=false, clearedRange;
   const sectionAt=y=>y>=pitch && lanes[laneIndex(map.scrollTop+y)]?.section;
   const axisAt=y=>lanes[laneIndex(map.scrollTop+(y<pitch?0:y))]?.axis;
-  const valueAt=(x,a)=>a.min+a.span*Math.max(0,Math.min(1,(x-left-6+map.scrollLeft)/width()));
+  const valueAt=(x,a)=>a.invert(a.span*Math.max(0,Math.min(1,(x-left-6+map.scrollLeft)/width())));
   function edgeAt(x,axis) {
     if(!axis || t.range?.axis!==axis.axis)return;
     return ['lo','hi'].find(side=>Math.abs(xPos(t.range[side],axis)-x)<=6);
@@ -857,6 +999,7 @@ function showTrajectory(el, evidence, tl={}) {
     const dx=e.clientX-drag.x;
     if(Math.abs(dx)<4 && !moved)return;
     moved=true;
+    t.recent=false;
     if(drag.pan){map.scrollLeft=drag.left-dx;return;}
     const {axis,start}=drag;
     const end=valueAt(e.offsetX,axis);
@@ -908,7 +1051,8 @@ function showTrajectory(el, evidence, tl={}) {
     }
   };
   canvas.addEventListener('wheel',e=>{
-    if(e.shiftKey || Math.abs(e.deltaX)>Math.abs(e.deltaY) || !e.deltaY)return;
+    if(e.shiftKey || Math.abs(e.deltaX)>Math.abs(e.deltaY)) {t.recent=false;return;}
+    if (!e.deltaY)return;
     // Scroll long lane lists over the names, zoom over the plot.
     if(e.offsetX<left && !e.ctrlKey && !e.metaKey)return;
     e.preventDefault();
@@ -939,20 +1083,26 @@ function showTrajectory(el, evidence, tl={}) {
     if (!frame) frame = requestAnimationFrame(()=>{ frame = null; paint(); });
   };
   input.onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();input.blur();reset();}};
-  input.oninput = () => { t.range=null; filter(0); };
+  input.oninput = () => { t.range=null; t.recent=false; t.zoom=1; t.left=map.scrollLeft=0; filter(0); };
   input.value = t.query;
+  const savedLeft=t.left,savedY=t.scrollY || 0;
   filter(t.top);
-  if (pending.length) t.clock=setInterval(()=>{
+  if(t.recent && shared() && axes.size) {
+    recent(initial);
+  } else map.scrollLeft=savedLeft;
+  if (pending.some(r=>r.end>r.start)) t.clock=setInterval(()=>{
     if (!map.isConnected || state.view!=='timeline') {
       clearInterval(t.clock);
       return;
     }
-    if (state.liveDisconnected || !state.liveEnabled || drag || ordered()) return;
+    if (drag) return;
     advance();
     layout();
+    if(t.recent)recent();
     updateRange(list.scrollTop);
+    if(!pending.some(r=>r.end>r.start)) { clearInterval(t.clock); t.clock=null; }
   },1000);
-  map.scrollLeft=t.left;map.scrollTop=t.scrollY || 0;draw();
+  map.scrollTop=savedY;draw();
   if (editing) {
     input.focus({preventScroll:true});
     input.setSelectionRange(cursor,cursor);
@@ -960,6 +1110,7 @@ function showTrajectory(el, evidence, tl={}) {
   t.observer = new ResizeObserver(()=>{
     if(!detail.hidden && list.clientHeight<83 && detail.offsetHeight>65)
       resizeDetail(detail.offsetHeight+list.clientHeight-84);
+    if(t.recent && map.clientWidth>left+18)recent();
     draw();paint();
   });
   t.observer.observe(list);

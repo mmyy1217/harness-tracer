@@ -158,3 +158,51 @@ def test_promotion_and_artifact_have_distinct_time_bases(history):
     assert promo["promoted"] and promo["operation"] == "promote"
     assert point["time_basis"] == "local_file_mtime"
     assert point["label"] == "pipe/summary.json"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node")
+def test_timeline_folding_roundtrip_and_live_evidence():
+    js = Path(__file__).parents[1] / "harness_tracer/viewer/assets/js"
+    src = "const LIVE_API='/api/dag', DAG={};\n"
+    src += "\n".join((js / f).read_text() for f in ("state.js", "timeline.js", "trajectory.js"))
+    src += """
+    const assert=require('node:assert/strict');
+    const at=Date.parse('2026-12-22T00:00:00Z');
+    const ms=minutes=>at+60000*minutes;
+    const windows=[[0,20],[1,2],[25,25],[565,568],[590,590]].map(([a,b])=>
+      ({x0:ms(a),x1:ms(b),start:ms(a),end:ms(b),e:{}}));
+    const axis=trajectoryScale(at,ms(590),windows,true);
+    assert.equal(axis.gaps.length,2);
+    assert.equal(axis.gaps[0].from,ms(25));
+    assert.equal(trajectoryGapLabel(axis.gaps[0]),'9h0m0s');
+    assert.equal(axis.span,30*60000);
+    for (const i of [0,1,20,25,26,180,564,565,566,568,570,589,590])
+      assert.ok(Math.abs(axis.invert(axis.project(ms(i)))-ms(i))<.01);
+    const plain=trajectoryScale(at,ms(590),windows,false);
+    assert.equal(plain.span,590*60000);
+    assert.equal(plain.gaps.length,0);
+    assert.equal(trajectoryCoverage(windows,at,ms(590)),23*60000);
+
+    const item={run:'start-only',evaluation_id:'test',evaluation_kind:'evaluation_start',
+      recorded_at:new Date(at).toISOString(),complete:false};
+    const ohData=()=>({tilelang_measurements:{rows:[item]}});
+    const [start]=trajectoryEvents({},{});
+    assert.equal(start.start,start.end);
+    assert.equal(start.e.status,'end_unknown');
+    assert.ok(!evaluationIsLive(start.e,at+1000));
+    item.heartbeat_at=new Date(ms(2)).toISOString();
+    const [open]=trajectoryEvents({},{});
+    assert.ok(evaluationIsLive(open.e,ms(2)+500));
+    assert.ok(!evaluationIsLive(open.e,ms(1)));
+    assert.ok(!evaluationIsLive(open.e,ms(4)));
+    assert.equal(trajectoryCoverage([{...open,end:ms(2)}],at,ms(3),null,true),0);
+
+    Object.assign(item,{complete:true,evaluation_kind:'bench',started_at:new Date(at).toISOString(),
+      recorded_at:new Date(ms(3)).toISOString(),ok:true});
+    const [done]=trajectoryEvents({},{});
+    assert.equal(done.key,start.key);
+    assert.equal(done.e.status,'completed');
+    assert.equal(done.e.duration_s,180);
+    assert.ok(!evaluationIsLive(done.e,ms(2)+500));
+    """
+    subprocess.run(["node"], input=src, text=True, check=True)
