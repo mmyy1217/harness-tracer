@@ -248,3 +248,59 @@ assert.ok(!hardwareView.matches(oh,'C2','bs2_16k'));
 click({hwReset:''});
 assert.ok(hardwareView.matches(oh,'C2','bs2_16k'));
 """)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node")
+def test_live_roofline_fit_keeps_the_visible_ceiling():
+    root = Path(__file__).parents[1] / "harness_tracer/viewer/assets/js"
+    sources = ("state", "matrix", "roofline_data", "roofline_plot", "roofline_live", "performance_live", "hardware")
+    code = "\n".join((root / (name + ".js")).read_text() for name in sources)
+    subprocess.run(["node"], check=True, text=True, input="""
+const assert=require('node:assert/strict'), LIVE_API='/api/dag', DAG={};
+""" + code + """
+const row={candidate_id:'a',generation:'g',evaluation_id:'r',run:'trial',official_comparison:true,
+  ok:true,complete:true,case_keys:{x:'x',y:'y'},cases:{x:{accuracy:true,candidate_ms:[1]},y:{accuracy:true,candidate_ms:[2]}}};
+const oh={candidates:{a:{version_number:1}},tilelang_measurements:{rows:[row]}};
+const items=['x','y'].map((name,i)=>({name,row,response:{ok:true,result:{case:name,
+  peak_gflops:432000,memory_bandwidth_gbps:4000,
+  inputs:{ops:[106,108.5][i]*1e9,bytes_moved:1e9,duration_ms:i+1}}}}));
+let chart;
+const render=rooflinePlot.render;
+rooflinePlot.render=c=>{chart=c;return render(c);};
+rooflineView.render(items,oh);
+assert.equal(chart.ui.fit,true);
+const domain=()=>chart.domain.slice(0,4);
+const focused=domain();
+const [lo,hi,bottom,top]=focused;
+const fraction=Math.log10(108.5/106)/(hi-lo);
+assert.ok(fraction>.8 && fraction<.85);
+assert.ok(lo<Math.log10(108) && hi>Math.log10(108));
+assert.ok(bottom<Math.log10(54250) && top>Math.log10(432000));
+assert.equal(chart.positions.length,2);
+// Small live changes stay still. A new extreme must be included immediately.
+const p=chart.visible[0];
+p.x=105.99;
+render(chart);
+assert.deepEqual(domain(),focused);
+p.x=90;
+render(chart);
+assert.ok(domain()[0]<Math.log10(90));
+assert.equal(chart.positions.length,2);
+p.x=106;
+chart.ui.fit=false;
+render(chart);
+assert.ok(domain()[1]-domain()[0]>.15);
+chart.ui.zoom=focused;
+render(chart);
+assert.deepEqual(domain(),focused);
+chart.ui.zoom=null;
+chart.ui.fit=true;
+// One intensity, far below the ridge. Cover both local bandwidth slopes.
+chart.set.model.bidirectional_gbps=5000;
+for(const point of chart.visible) {point.x=1;point.y=2000;}
+const svg=render(chart);
+const [a,b,c,d]=domain();
+assert.ok(a<0 && b>0 && b<1);
+assert.ok(c<Math.log10(2000) && d>b+Math.log10(5000) && d<Math.log10(432000));
+assert.ok(!svg.includes('NaN') && !svg.includes('Infinity'));
+""")

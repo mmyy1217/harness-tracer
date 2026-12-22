@@ -58,6 +58,44 @@ const rooflinePlot = (function(){
     }
     return out;
   }
+  // Fit in log space. A live refresh can shift the extrema slightly, so
+  // retain the previous limits while the change fits inside the padding.
+  function focusedRange(ui,xs,ys,margin,peak,bw,bi) {
+    const previous=ui.fitRange;
+    function stable(lo,hi,index) {
+      const tolerance=(hi-lo)*.025;
+      return previous && Math.abs(previous[index]-lo)<tolerance &&
+        Math.abs(previous[index+1]-hi)<tolerance ?
+        previous.slice(index,index+2) : [lo,hi];
+    }
+    const left=Math.min(...xs),right=Math.max(...xs);
+    const span=right-left;
+    // A single intensity needs a finite viewport. For distinct intensities
+    // reserve about 8% on each side, or space for the two label columns.
+    const pad=span===0 ? .025 : Math.max(.00001,span*margin);
+    let lo=left-pad,hi=right+pad;
+    if(pos(peak) && pos(bw)) {
+      const knee=Math.log10(peak/bw);
+      if(knee>=left-1.5*pad && knee<=right+1.5*pad) {
+        lo=Math.min(lo,knee-.5*pad);
+        hi=Math.max(hi,knee+.5*pad);
+      }
+    }
+    const [x0,x1]=stable(lo,hi,0);
+    // The envelope is monotonic. Both endpoints cover its visible segment,
+    // including the plateau, without pulling a distant ridge into view.
+    if(pos(peak) && pos(bw)) {
+      for(const band of [bw,bi]) if(pos(band)) {
+        for(const x of [x0,x1]) ys.push(Math.min(Math.log10(peak),x+Math.log10(band)));
+      }
+    } else if(pos(peak)) ys.push(Math.log10(peak));
+    const low=Math.min(...ys),high=Math.max(...ys);
+    const gap=Math.max(.025,(high-low)*.1);
+    const [y0,y1]=stable(low-gap,high+gap,2);
+    ui.fitRange=[x0,x1,y0,y1];
+    return ui.fitRange;
+  }
+
   function physical(ctx) {
     const {set,visible,ui,versions,shapes,width:W}=ctx;
     const points=visible.filter(p=>pos(p.x)&&pos(p.y));
@@ -73,18 +111,23 @@ const rooflinePlot = (function(){
     const xs=points.map(p=>Math.log10(p.x)),ys=points.map(p=>Math.log10(p.y));
     const tf=pos(peak)?peak>=10000:Math.max(...ys)>=4, unit=tf?1000:1;
     const unitName=tf?'TFLOP/s':'GFLOP/s';
-    if(ridge && !ui.fit) xs.push(Math.log10(ridge));
-    if(pos(peak) && !ui.fit) ys.push(Math.log10(peak));
-    function extent(v,margin) {
-      const a=Math.min(...v),b=Math.max(...v);
-      const pad=Math.max(.075,(b-a)*margin);
-      return [a-pad,b+pad];
+    const gutter=Math.min(163,(R-L)*.26);
+    const margin=named?gutter/(R-L-2*gutter):.1;
+    function autoRange() {
+      if(ui.fit && LIVE_API) return focusedRange(ui,xs,ys,margin,peak,bw,bi);
+      // Preserve full range and the point-only fit in exported reports.
+      if(ridge && !ui.fit) xs.push(Math.log10(ridge));
+      if(pos(peak) && !ui.fit) ys.push(Math.log10(peak));
+      function extent(v,margin) {
+        const a=Math.min(...v),b=Math.max(...v);
+        const pad=Math.max(.075,(b-a)*margin);
+        return [a-pad,b+pad];
+      }
+      const [min,max]=extent(xs,named?margin:.14);
+      if(ridge && !ui.fit) ys.push(Math.min(Math.log10(peak),min+Math.log10(bw)));
+      return [min,max,...extent(ys,.12)];
     }
-    const gutter= Math.min(163,(R-L)*.26);
-    const [min,max]=extent(xs,named ? gutter/(R-L-2*gutter) : .14);
-    if(ridge && !ui.fit) ys.push(Math.min(Math.log10(peak),min+Math.log10(bw)));
-    const [bot,top]=extent(ys,.12);
-    const [x0,x1,y0,y1]=ui.zoom || [min,max,bot,top];
+    const [x0,x1,y0,y1]=ui.zoom || autoRange();
     ctx.domain=[x0,x1,y0,y1,L,R,T,B];
     const xx=v=>L+(v-x0)/(x1-x0)*(R-L), yy=v=>B-(v-y0)/(y1-y0)*(B-T);
     const X=v=>xx(Math.log10(v)),Y=v=>yy(Math.log10(v));
@@ -98,10 +141,13 @@ const rooflinePlot = (function(){
     svg+=label(L,T-18,tr('等效吞吐','Throughput')+'  ·  '+unitName,'start','rf-axis')+
       label(R,T-18,ui.zoom||ui.fit?tr('局部范围','Detail'):tr('双对数坐标','Log–log scale'),'end')+
       label((L+R)/2,H-10,tr('计算强度','Arithmetic intensity')+'  ·  FLOP/B','middle','rf-axis');
+    // Closely spaced intensities can round to identical four-digit labels.
+    const precision=Math.max(4,Math.ceil(-Math.log10(x1-x0))+3);
+    const intensity=v=>+v.toPrecision(precision);
     for(const value of logTicks(x0,x1,R-L,54)) {
       const x=X(value);
       svg+=line(`M${x} ${T}V${B}`,'rf-grid');
-      if(!showKnee || Math.abs(x-knee)>40) svg+=label(x,B+20,n(value));
+      if(!showKnee || Math.abs(x-knee)>40) svg+=label(x,B+20,intensity(value));
     }
     for(const value of logTicks(y0-Math.log10(unit),y1-Math.log10(unit),B-T,29)) {
       const y=Y(value*unit);
@@ -133,10 +179,10 @@ const rooflinePlot = (function(){
         }
       }
       if(showKnee) {
-        svg+=line(`M${knee} ${Math.min(B,Math.max(T,peakY))}V${B}`,'rf-guide')+label(knee,B+20,n(ridge),'middle','rf-hot');
+        svg+=line(`M${knee} ${Math.min(B,Math.max(T,peakY))}V${B}`,'rf-guide')+label(knee,B+20,intensity(ridge),'middle','rf-hot');
         if(showPeak) {
           svg+=`<circle cx="${knee}" cy="${peakY}" r="4.7" fill="var(--rf-plot)" stroke="var(--rf-red)" stroke-width="2.4"/>`+
-            label(knee+(knee>R-130?-10:10),Math.max(T+10,peakY-10),tr('拐点 ','Ridge ')+n(ridge),knee>R-130?'end':'start','rf-hot');
+            label(knee+(knee>R-130?-10:10),Math.max(T+10,peakY-10),tr('拐点 ','Ridge ')+intensity(ridge),knee>R-130?'end':'start','rf-hot');
           reserve(knee,peakY-10,knee+(knee>R-130?-106:106),peakY-10);
         }
       }

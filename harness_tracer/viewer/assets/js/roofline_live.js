@@ -251,7 +251,7 @@ const versionHistory = (function(){
 const rooflineView = (function(){
   const tr=viewerText, {pos,text,compare,avg}=rooflineData;
   const defaults=()=>({key:'',base:'',active:'',modes:[],batches:[],hide:[],view:'physical',
-    sort:'',desc:false,relative:false,labels:true,lines:true,gaps:true,fit:false,zoom:null,pin:null,showAll:false});
+    sort:'',desc:false,relative:false,labels:true,lines:true,gaps:true,fit:true,fitRange:null,zoom:null,pin:null,showAll:false});
   let ui=defaults(), ctx=null;
   let preferKernel=false, request=null, trial=null;
   const reset=()=>{ui=defaults();ctx=null;preferKernel=false;request=null;trial=null;};
@@ -376,7 +376,7 @@ const rooflineView = (function(){
     const hasTarget=ctx.versions.some(v=>v.role==='target'),hasBest=ctx.versions.some(v=>v.role==='best');
     const hint=mode==='history'?tr('按版本顺序排列，断开处缺少同口径数据。','Ordered by version. Gaps mark missing data.'):
       mode==='latency'?tr('红线为模型下界，每个版本占一行。右侧数值取当前版。','Red tick marks the floor. One bar per version. Values show the current version.'):
-      tr('拖框放大，双击还原。悬停查看，单击锁定。','Drag to zoom, double-click to reset. Hover to preview, click to pin.');
+      tr('拖框放大，双击恢复聚焦。悬停查看，单击锁定。','Drag to zoom, double-click to refocus. Hover to preview, click to pin.');
     const caveat=[set.kernel?tr('仅设备任务。','Device task only.'):'',
       hasBest?tr('逐项最佳可能来自不同版本。','Per-case best may mix builds.'):'',
       hasTarget?tr('目标为规划值。','Targets are planned values.'):
@@ -745,6 +745,8 @@ const rooflineView = (function(){
     }
     function refresh(key) {
       hideTip();
+      // User choices should immediately refit. Only smooth automatic updates.
+      if(['fit','variant','recent','all','labels'].includes(key)) ui.fitRange=null;
       if(key==='sort') {
         part('results').innerHTML=table();
         highlight(ui.pin && ctx.selected);
@@ -790,7 +792,7 @@ const rooflineView = (function(){
         const field='hide';
         ui[field]=ui[field].includes(value)?ui[field].filter(v=>v!==value):ui[field].concat(value);
         ui.zoom=null;
-      } else if(key==='fit'||key==='resetZoom') {ui.fit=key==='fit' && !ui.fit;ui.zoom=null;}
+      } else if(key==='fit'||key==='resetZoom') {ui.fit=key==='fit';ui.zoom=null;}
       else if(e.type==='checkbox') ui[key]=e.checked;
       else {
         ui[key]=value;
@@ -852,7 +854,7 @@ const rooflineView = (function(){
         if(part('picker')?.open) part('picker').open=false;
         else if(brush) stop();
         else if(ui.pin) choosePoint(null);
-        else if(ui.zoom) {ui.zoom=null;refresh();}
+        else if(ui.zoom) {ui.zoom=null;ui.fit=true;refresh('fit');}
       }
     });
     let hovered=null,leaveTimer;
@@ -972,7 +974,7 @@ const rooflineView = (function(){
     document.addEventListener('pointercancel',stop);
     el.addEventListener('dblclick',e=>{
       if(!e.target.closest('.rf-physical')) return;
-      ui.zoom=null;ui.fit=false;refresh();
+      ui.zoom=null;ui.fit=true;refresh('fit');
     });
     if(typeof ResizeObserver!=='undefined') {
       let observed=null;
