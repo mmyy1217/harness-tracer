@@ -11,3 +11,14 @@
 .hw-table .rf-meter { min-width: 64px }
 .hw-warning { color: var(--day-amber) }
 .hw-section .rf-table [data-jump-attempt] { color: var(--day-blue); padding: 0; background: none; border: none }
+.hw-filters,.hw-options {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 14px;border-bottom:1px solid var(--border)}
+.hw-options {background:var(--surface-2);max-height:145px;overflow:auto}
+.hw-section :is(.hw-filters,.hw-options) button {border:1px solid var(--border);max-width:100%;text-overflow:ellipsis;overflow:hidden}
+.hw-section :is(.hw-on,[data-hw-field][aria-expanded=true],[data-hw-empty][aria-pressed=true],.hw-options [aria-pressed=true]) {
+  color:var(--rf-best);background:var(--day-hover);border-color:var(--rf-best)
+}
+.hw-section [data-hw-reset],.hw-options [data-hw-field] {margin-left:auto;color:var(--muted)}
+.hw-table :is(th,td):nth-child(5) {text-align:left}
+.hw-section .hw-table [data-hw-expand] {color:var(--rf-best);background:var(--surface-2);padding:2px 6px}
+.hw-table .hw-raw td {background:var(--surface-2);color:var(--muted)}
+.hw-table .hw-raw td:first-child {padding-left:22px;box-shadow:inset 3px 0 var(--rf-best)}

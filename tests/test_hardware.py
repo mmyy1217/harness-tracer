@@ -182,3 +182,54 @@ row.quick=false;
 delete row.cases.y.ratio;
 assert.ok(!html().includes('4.000×'));
 """)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node")
+def test_capture_groups_and_shared_table_filters():
+    js = Path(__file__).parents[1] / "harness_tracer/viewer/assets/js/hardware.js"
+    subprocess.run(["node"], check=True, text=True, input="""
+const assert=require('node:assert/strict'), esc=String, viewerText=(zh,en)=>en;
+const saved=new Map(),sessionStorage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)};
+""" + js.read_text() + """
+const raw=(id,avg,more={})=>({id,candidate_id:'a',case:'bs2_4k',lengths:[4096,4096],
+  device:'A',kernel:'k',stage:'full',source:'PipeUtilization.csv',generated_sha256:'build',
+  ratios:{aic_cube:{avg}},extras:{aic_read_gbps:avg*2},...more});
+const oh={project:{project_id:'p'},candidates:{a:{version_number:2},b:{version_number:10}},
+  hardware_profiles:[raw('mark',98,{instrumented:true,mark_group:'prepare'}),
+    raw('r1',0),raw('r2',40),raw('r3',14),raw('x',88,{generated_sha256:'other'}),
+    raw('short',55,{lengths:[1024,1024]}),raw('second',22,{kernel:'k2',stage:'coop'}),
+    raw('other',44,{candidate_id:'b'}),raw('instr',null,{ratios:{},source:'InstrTimeline'}),
+    raw('marked-only',2,{instrumented:true,case:'bs2_16k',mark_group:'wait'})]};
+const before=JSON.stringify(oh);
+const rows=hardwareView.captures(oh);
+const groups=hardwareView.grouped(rows);
+assert.equal(groups.length,5);
+const full=groups.find(r=>r.id==='r1');
+assert.equal(full.records.length,6);
+assert.equal(full.repeats,3);
+assert.equal(full.ratios.aic_cube.avg,14);
+assert.equal(full.extras.aic_read_gbps,28);
+assert.equal(JSON.stringify(oh),before);
+const page=hardwareView.render(oh).html;
+assert.ok(page.indexOf('>C2<')<page.indexOf('>C10<'));
+assert.ok(page.includes('Median ×3') && page.includes('Instrumented · wait'));
+assert.ok(!page.includes('InstrTimeline'));
+const box={querySelector:()=>({})}, host={addEventListener:(key,fn)=>host.click=fn,
+  querySelector:()=>null,querySelectorAll:()=>[]};
+const renderMatrix=()=>{},ohData=()=>oh;
+hardwareView.bind(host);
+const click=dataset=>host.click({target:{closest:()=>({dataset,closest:()=>box})}});
+click({hwField:'version'});click({hwValue:'C2'});
+assert.ok(!hardwareView.matches(oh,'C10','bs2_4k'));
+click({hwValue:'C10'});click({hwField:'shape'});click({hwValue:'bs2_4k'});
+assert.ok(hardwareView.matches(oh,'C10','bs2_4k'));
+assert.ok(hardwareView.matches(oh,'C2','bs2_4k'));
+assert.ok(!hardwareView.matches(oh,'C2','bs2_16k'));
+click({hwField:'kernel'});click({hwValue:'coop'});
+assert.ok(hardwareView.matches(oh,'C2','bs2_4k'));
+assert.ok(!hardwareView.render(oh).html.includes('>full<'));
+assert.ok(hardwareView.matches({project:{project_id:'q'}},'C1','x'));
+assert.ok(!hardwareView.matches(oh,'C2','bs2_16k'));
+click({hwReset:''});
+assert.ok(hardwareView.matches(oh,'C2','bs2_16k'));
+""")

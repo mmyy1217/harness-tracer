@@ -262,7 +262,7 @@ const rooflineView = (function(){
     const v=p.series;
     const row=(k,l,n,html,t='')=>({k,l,n,html:html??esc(n??'—'),t});
     const point=(q,l)=>q?`<button class="rf-cell" data-rf-p="${q.index}" style="color:${ctx.style(q.series).color}">${l}</button>`:'—';
-    const shape=row('shape','Shape',s.i,point(p,esc(s.short)),s.name);
+    const shape=row('shape','Shape',s.name||s.short,point(p,esc(s.short)),s.name);
     const floor=row('floor',tr('下界 μs','Floor μs'),p.floor,fmt(p.floor,3),costs.map(c=>c.name+'  '+compact(c.time_us)+' μs').join('\n'));
     const trials=p.samples.map(q=>q.item.row).filter(Boolean);
     const jump=v.id && ctx.oh.candidates?.[v.id] && v.role!=='paired' && trials.length;
@@ -296,7 +296,11 @@ const rooflineView = (function(){
     ctx.columns=distinct(list.flatMap(p=>p.costs.map(m=>m.name)));
     ctx.hasWrites=list.some(p=>Number.isFinite(p.budget?.written_bytes));
     const {values,paired}=speedups();
-    const lines=list.map(p=>({p,cells:fields(p,values.get(p))})),heads=lines[0]?.cells || [];
+    // Apply the table filters after computing speedups over the full scope.
+    const facets=list.map(p=>({version:hardwareView.versionKey(ctx.oh,p.series.id,p.series.label),shape:p.shape.name||p.shape.short}));
+    const lines=list.filter((p,i)=>hardwareView.matches(ctx.oh,facets[i].version,facets[i].shape))
+      .map(p=>({p,cells:fields(p,values.get(p))}));
+    const heads=lines[0]?.cells || [];
     const idx=heads.findIndex(c=>c.k===ui.sort);
     if(idx>=0) lines.sort((a,b)=>{
       const l=a.cells[idx].n,r=b.cells[idx].n;
@@ -308,8 +312,9 @@ const rooflineView = (function(){
     const note=ctx.set.status==='probe'?tr('局部试验不计综合加速比','Partial trials have no overall speedup'):
       paired?tr('加速比按同轮配对基线计算，综合取几何平均','Paired speedup · Overall is the geometric mean'):
       tr('加速比按参照耗时计算，综合取几何平均','Reference speedup · Overall is the geometric mean');
-    const grid=`<div class="rf-scroll rf-table"><table><thead><tr>${titles}</tr></thead><tbody>${body}</tbody></table></div>`;
-    return hardwareView.section(ctx.oh,grid,note);
+    const grid=!lines.length?`<div class="pa-blank">${tr('当前分析范围内没有匹配记录，请更改范围或重置筛选。','No matches in this scope. Change scope or reset the filters.')}</div>`:
+      `<div class="rf-scroll rf-table"><table><thead><tr>${titles}</tr></thead><tbody>${body}</tbody></table></div>`;
+    return hardwareView.section(ctx.oh,grid,lines.length+'/'+list.length+' · '+note,facets);
   }
   function raw(p) {
     const item=p.item;
