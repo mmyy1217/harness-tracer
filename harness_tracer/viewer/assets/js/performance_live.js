@@ -159,7 +159,18 @@ const performanceView = (function performanceModule(){
       <small>${tr('暂无 Roofline 模型','No Roofline model')}</small></div>`;
     if(!versions.length) return tools+blank(tr('暂无完整评测','No completed evaluations'));
     const title=v=>esc([v.row.run,v.row.evaluation_id].filter(Boolean).join(' · '));
-    const charts=names.map((name,i)=>{
+    function historyCharts() {
+      // Without a Roofline model we can still show timings and matched counters.
+      const series=versions.map((v,i)=>({...v,sid:JSON.stringify([v.id,v.row.evaluation_id,i])}));
+      const shapes=names.map((name,i)=>{
+        const shape={key:name,name,short:name,points:new Map()};
+        for(const v of series) if(v.values[i]) shape.points.set(v.sid,{
+          shape,series:v,duration:v.values[i].us,samples:[{item:{row:v.row}}]});
+        return shape;
+      });
+      return versionHistory.render({oh,set:{key:['timings',generation]},versions:series,shapes});
+    }
+    const charts=history?'':names.map((name,i)=>{
       const limit=reference?.case_settings?.[name]?.max_ms ?? versions[0].row.case_settings?.[name]?.max_ms;
       const target=positive(limit)?limit*1000:null;
       const points=versions.filter(v=>v.values[i]);
@@ -172,24 +183,8 @@ const performanceView = (function performanceModule(){
           <div class="lt-track"><div style="width:${100*us/max}%;background:var(--pa-${i%8})"></div>${mark}</div>
           <strong>${us.toFixed(2)} μs</strong><span>${target?(100*target/us).toFixed(1)+'%':''}</span></div>`;
       }).join('');
-      const line=()=>{
-        const w=Math.max(340,versions.length*76),step=w/versions.length;
-        const y=us=>143-115*us/max;
-        let last=null;
-        const dots=versions.map((v,k)=>{
-          const x=step*(k+.5),p=v.values[i];
-          if(!p){last=null;return '';}
-          const cy=y(p.us);
-          const segment=last?`<line x1="${last.x}" y1="${last.cy}" x2="${x}" y2="${cy}" stroke-dasharray="4 3" stroke="currentColor"/>`:'';
-          last={x,cy};
-          return `${segment}<g><title>${title(v)}</title><circle cx="${x}" cy="${cy}" r="4" fill="currentColor"/>
-            <text x="${x}" y="${cy-11}">${p.us.toFixed(2)}</text><text x="${x}" y="164">${esc(v.label)}</text></g>`;
-        }).join('');
-        return `<svg width="${w}" style="min-width:100%;color:var(--pa-${i%8})" height="175" viewBox="0 0 ${w} 175" preserveAspectRatio="xMidYMid meet">
-          ${target?`<path stroke="var(--pa-2)" d="M0 ${y(target)}h${w}"/>`:''}${dots}</svg>`;
-      };
       return `<section><header>${esc(name)} · μs <small>${target?tr('目标 ','Target ')+target.toFixed(2):''}</small></header>
-        <div class="lt-scroll">${history?line():bars}</div></section>`;
+        <div class="lt-scroll">${bars}</div></section>`;
     }).join('');
     const ordered=[...versions].reverse();
     if(ui.matrixOrder==='fastest') ordered.sort((a,b)=>(a.score??Infinity)-(b.score??Infinity));
@@ -204,7 +199,8 @@ const performanceView = (function performanceModule(){
       <small>${tr('达成率 = 目标 / 实测 · 加速比 = 配对耗时比的倒数 · 综合取几何平均','Attainment = target / measured · Speedup = inverse paired ratio · Overall = geometric mean')}</small></div>
       <div class="mx-scroll"><table class="mx-table lt-table"><thead><tr><th>${tr('版本','Version')}</th>
       ${names.map(n=>'<th>'+esc(n)+' · μs</th>').join('')}<th>${tr('综合加速比','Overall speedup')}</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
-    return tools+`<div class="lt-charts">${charts}</div><div class="rf-root rf-results">${hardwareView.section(oh,details)}</div>`;
+    const plots=history?`<div class="rf-root">${historyCharts()}</div>`:`<div class="lt-charts">${charts}</div>`;
+    return tools+plots+`<div class="rf-root rf-results">${hardwareView.section(oh,details)}</div>`;
   }
   function bind(el) {
     rooflineView.bind(el);

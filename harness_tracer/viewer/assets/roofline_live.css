@@ -281,3 +281,47 @@
 .rf-work:is(:focus-visible,:hover) {color:var(--text-bright)}
 .rf-tooltip.rf-work-tip {width:min(440px,94vw);white-space:pre-line;font-variant-numeric:tabular-nums;line-height:1.65}
 .rf-work-tip::first-line {font-weight:650;color:var(--rf-best)}
+
+/* Version history. All five plots and both label rows share one horizontal scale. */
+.vh-panel {min-width:0;background:var(--surface);border:1px solid var(--border);border-top:none}
+.vh-tools,.vh-heading,.vh-legend,.vh-tools label {display:flex;align-items:center;gap:7px}
+.vh-tools,.vh-heading {flex-wrap:wrap;padding:10px 16px;gap:6px 18px}
+.vh-tools label,.vh-note,.vh-axis,.vh-heading small,.vh-blank {color:var(--muted)}
+.vh-tools select:disabled {color:var(--text);opacity:1;cursor:default}
+.vh-note {padding:0 16px 8px;font-size:11px}
+.vh-status {padding:7px 16px;background:var(--surface-2);color:var(--text-bright);overflow-wrap:anywhere}
+.vh-scroll {overflow:auto;container-type:inline-size}
+.vh-chart {padding-bottom:14px;border-top:1px solid var(--border)}
+.vh-heading {position:sticky;left:0;width:100cqi;box-sizing:border-box;padding-bottom:12px}
+.vh-heading strong {color:var(--text-bright);font-size:13px}
+.vh-legend {gap:5px;white-space:nowrap;font-size:11px}
+.vh-legend::before {content:"";width:15px;border-top:2px solid}
+.vh-legend.vh-dash::before {border-top-style:dashed}
+.vh-legend b {color:var(--text-bright);font-family:var(--rf-font);min-width:6ch}
+.vh-blue {color:var(--rf-best)}
+.vh-teal {color:var(--rf-target)}
+.vh-amber {color:var(--rf-active)}
+.vh-purple {color:#c598ff}
+:root[data-theme="light"] .vh-purple {color:#803cc2}
+.vh-ticks {display:flex;margin:3px 56px}
+.rf-root .vh-ticks button {flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;padding:3px 4px;color:var(--muted);font-family:var(--rf-font)}
+.rf-root .vh-ticks .current {color:var(--rf-best);background:color-mix(in srgb,var(--rf-best) 12%,transparent)}
+.rf-root .vh-ticks [aria-pressed=true] {border-color:var(--rf-best)}
+.vh-row {position:relative}
+.vh-axis {position:absolute;top:-7px;bottom:-7px;display:flex;flex-direction:column;justify-content:space-between;font:11px/14px var(--rf-font)}
+.vh-left {right:calc(100% - 48px);text-align:right}
+.vh-right {left:calc(100% - 48px)}
+.vh-track {
+  position:relative;margin:0 56px;height:94px;cursor:crosshair;
+  border-block:1px solid var(--border);
+  background:linear-gradient(var(--rf-grid),var(--rf-grid)) center/100% 1px no-repeat,var(--rf-plot);
+}
+.vh-trace,.vh-trace svg,.vh-blank {position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+.vh-trace path {fill:none;stroke:currentColor;stroke-width:1.8}
+.vh-dash path {stroke-dasharray:5 4}
+.vh-trace i {position:absolute;transform:translate(-50%,-50%);width:6px;height:6px;border-radius:50%;background:currentColor;color:inherit}
+.vh-trace.vh-dash i {background:transparent;width:9px;height:9px;border:1.5px solid}
+.vh-rule {position:absolute;left:var(--vh-x);inset-block:-4px;border-left:1px dashed var(--text);opacity:.6;pointer-events:none}
+.vh-blank {display:grid;place-items:center;background:var(--rf-plot)}
+
+.vh-heading [data-vh-current] {color:var(--rf-best);font:600 12px var(--rf-font)}

@@ -170,6 +170,21 @@ const oh={candidates:{a:{version_number:1}},hardware_profiles:[{id:'snapshot',ra
   tilelang_measurements:{rows:[row]}};
 const html=()=>rooflineView.render(items,oh);
 const page=html();
+rooflineView.showPlot('history');
+const profile={id:'first',candidate_id:'a',case:'x',kernel:'k',stage:'full',
+  device:'NPU',lengths:[4096],ratios:{aic_cube:{avg:0}},extras:{aic_read_gbps:14.2}};
+const trial={...row,device:'NPU',case_settings:{x:{lengths:[4096]}}};
+const perf={...oh,hardware_profiles:[profile,
+  {...profile,id:'short',lengths:[128],ratios:{aic_cube:{avg:63}}},
+  {...profile,id:'different',device:'B',ratios:{aic_cube:{avg:71}}},
+  {...profile,id:'marked',instrumented:true,mark_group:'split',ratios:{aic_cube:{avg:79}}}]};
+const trend=rooflineView.render(items.map(i=>({...i,row:trial})),perf);
+assert.equal(trend.split('class="vh-chart"').length-1,5);
+for(const reading of ['100.00 μs','30.00%','20.00%','>0.00%<','14.20 GB/s','split'])
+  assert.ok(trend.includes(reading),reading);
+for(const reading of ['63.00%','71.00%','79.00%','NaN','Infinity'])
+  assert.ok(!trend.includes(reading),reading);
+rooflineView.showPlot('physical');
 for(const label of ['性能明细','硬件利用率','综合加速比','2.000×','8.000×','4.000×','MFU','BWU',
     'data-metric="ops"','data-metric="bytes_moved"','data-jump-attempt="a"']) assert.ok(page.includes(label),label);
 for(const label of ['资源与耗时下界','性能矩阵','同用例参考']) assert.ok(!page.includes(label));

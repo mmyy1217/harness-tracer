@@ -1,3 +1,253 @@
+// The top two plots describe the benchmark. Kernel counters are independent
+// diagnostic captures and must never supply timings or change the ranking.
+const versionHistory = (function(){
+  const tr=viewerText;
+  const finite=Number.isFinite;
+  const fmt=(n,u='')=>finite(n)?(n!==0&&Math.abs(n)<.01?Number(n.toPrecision(2)):n.toFixed(2))+u:'—';
+  const natural=(a,b)=>a.localeCompare(b,'en',{numeric:true});
+  const x=(i,n)=>100*(i+.5)/n;
+  const share=(rate,peak)=>finite(rate)&&rate>=0&&finite(peak)&&peak>0?100*rate/peak:null;
+  const label=v=>v.label.match(/^C\d+(?= |$)/)?.[0]||v.label;
+  const initial=()=>({shape:'',kernel:'',mark:'',engine:'aic',pin:null});
+  let ui=initial(),scope,context,model;
+
+  function compatible(r,p) {
+    if(!p || !p.series.id || r.candidate_id!==p.series.id || r.case!==p.shape.name) return false;
+    if(['paired','observation','target','best'].includes(p.series.role)) return false;
+    // A shortened diagnostic can reuse the full case name. Require a matching
+    // input on every contributing trial, or its explicit evaluation ID.
+    return p.samples.every(s=>{
+      const row=s.item.row;
+      const device=row?.device || s.p?.resolved_variant || s.p?.device;
+      const lengths=row?.case_settings?.[r.case]?.lengths;
+      if(r.device && device && r.device!==device) return false;
+      if(r.evaluation_id && row?.evaluation_id!==r.evaluation_id) return false;
+      if(r.lengths?.length && lengths?.length)
+        return !!device && !!r.device && JSON.stringify(lengths)===JSON.stringify(r.lengths);
+      return !!r.evaluation_id && row?.evaluation_id===r.evaluation_id;
+    });
+  }
+  const kernelKey=r=>JSON.stringify([r.kernel,r.stage||'']);
+  const markKey=r=>r.instrumented?'mark:'+(r.mark_group||r.id):'regular';
+  function collect(ctx) {
+    const versions=ctx.versions.filter(v=>!['target','best','paired'].includes(v.role));
+    const byCase=new Map();
+    for(const r of hardwareView.captures(ctx.oh)) {
+      if(!r.candidate_id || !Object.values(r.ratios||{}).some(m=>finite(m.avg))) continue;
+      if(!byCase.has(r.case)) byCase.set(r.case,[]);
+      byCase.get(r.case).push(r);
+    }
+    const choices=ctx.shapes.map(shape=>{
+      const columns=versions.map(v=>({v,p:shape.points.get(v.sid)}));
+      const captures=byCase.get(shape.name)||[];
+      const kernels=new Map();
+      columns.forEach(({p},i)=>{
+        for(const r of captures) {
+          if(!compatible(r,p)) continue;
+          const key=kernelKey(r);
+          if(!kernels.has(key)) kernels.set(key,{key,name:r.stage||r.kernel,full:r.kernel,marks:new Map()});
+          const marks=kernels.get(key).marks,mark=markKey(r);
+          if(!marks.has(mark)) marks.set(mark,{key:mark,rows:new Map(),name:r.instrumented?
+            tr('插桩','Instrumented')+' · '+(r.mark_group||r.id):tr('常规','Regular')});
+          const rows=marks.get(mark).rows;
+          if(!rows.has(i)) rows.set(i,[]);
+          rows.get(i).push(r);
+        }
+      });
+      const list=[...kernels.values()];
+      const names=list.map(k=>k.name);
+      for(const k of list) {
+        if(names.indexOf(k.name)!==names.lastIndexOf(k.name)) k.name=k.full;
+        k.options=[...k.marks.values()].sort((a,b)=>Number(b.key==='regular')-Number(a.key==='regular')||
+          b.rows.size-a.rows.size||natural(a.name,b.name));
+      }
+      const score=k=>k.options[0].rows.size+(k.marks.has('regular')?versions.length:0);
+      list.sort((a,b)=>score(b)-score(a)||natural(a.name,b.name));
+      return {shape,columns,kernels:list,score:list.length?score(list[0]):0};
+    });
+    const current=choices.find(s=>s.shape.key===ui.shape) ||
+      choices.reduce((best,s)=>!best||s.score>best.score?s:best,null);
+    if(!current || !versions.length) return null;
+    const {shape,columns,kernels}=current;
+    const kernel=kernels.find(k=>k.key===ui.kernel)||kernels[0];
+    const mark=kernel?.marks.get(ui.mark)||kernel?.options[0];
+    ui.shape=shape.key;
+    ui.kernel=kernel?.key||'';
+    ui.mark=mark?.key||'';
+    for(const [i,c] of columns.entries()) {
+      const rows=mark?.rows.get(i)||[];
+      // Keep different routes and builds separate. Ambiguous matches stay blank.
+      const groups=hardwareView.grouped(rows);
+      if(groups.length===1 && groups[0].repeats===rows.length) c.capture=groups[0];
+      else if(rows.length) c.ambiguous=true;
+    }
+    return {choices,shape,columns,kernels,kernel,mark};
+  }
+
+  function metrics(m) {
+    const line=(name,color,get,unit='%',dash=false)=>({name,color,unit,dash,values:m.columns.map(get)});
+    const pipe=(label,color,key)=>line(label,color,c=>c.capture?.ratios[key]?.avg);
+    const memory=(label,color,key,l2)=>line(label,color,c=>c.capture?.extras?.[ui.engine+'_'+key],l2?'%':' GB/s',l2);
+    const cube=m.columns.some(c=>String(c.p?.p?.engine).toLowerCase()==='cube');
+    return [
+      [tr('实测时延','Latency'),'μs',[line(tr('时延','Latency'),'blue',c=>c.p?.duration,' μs')]],
+      [tr('有效利用率','Effective utilization'),'%',[
+        line('HBM MBU','teal',c=>share(c.p?.gbps,c.p?.bw)),
+        line(cube?'Cube MFU':'MFU','amber',c=>share(c.p?.y,c.p?.peak),'%',true)]],
+      [tr('计算流水线','Compute activity'),'%',[
+        pipe('Cube','amber','aic_cube'),pipe('Vector','blue','aiv_vec')]],
+      [tr('搬运流水线','Transfer activity'),'%',[
+        pipe('AIC MTE2','blue','aic_mte2'),pipe('AIV MTE2','teal','aiv_mte2'),pipe('AIV MTE3','purple','aiv_mte3')]],
+      [tr('存储系统','Memory')+' · '+ui.engine.toUpperCase(),'GB/s',[
+        memory(tr('主存读','Read'),'blue','read_gbps'),memory(tr('主存写','Write'),'teal','write_gbps'),
+        memory(tr('L2 读命中','L2 read hit'),'amber','read_l2',true),
+        memory(tr('L2 写命中','L2 write hit'),'purple','write_l2',true)]]
+    ];
+  }
+  function ceiling(value) {
+    if(!(value>0)) return 1;
+    const base=10**Math.floor(Math.log10(value));
+    return base*([1,1.5,2,2.5,3,4,5,6,8,10].find(t=>t*base>=value)||10);
+  }
+  function chart([title,unit,lines],index,m) {
+    const count=m.columns.length;
+    const max=Math.max(0,...lines.filter(l=>l.unit.trim()===unit).flatMap(l=>l.values.filter(finite)));
+    const limit=unit==='%'?Math.max(100,Math.ceil(max/10)*10):ceiling(max);
+    const tick=v=>Number(v.toPrecision(3));
+    const axis=(top,side)=>`<div class="vh-axis vh-${side}"><span>${tick(top)}</span><span>${tick(top/2)}</span><span>0</span></div>`;
+    const legend=lines.map(l=>{
+      l.idx=m.lines.push(l)-1;
+      return `<span class="vh-legend vh-${l.color}${l.dash?' vh-dash':''}">${esc(l.name)}
+        <b data-vh-read="${l.idx}">${fmt(l.values[m.index],l.unit)}</b></span>`;
+    }).join('');
+    let has=false;
+    const traces=lines.map(l=>{
+      const scale=l.unit==='%' && unit!=='%'?100:limit;
+      let path='',dots='',connect=false;
+      l.values.forEach((v,i)=>{
+        if(!finite(v)) {connect=false;return;}
+        has=true;
+        const a=x(i,count), b=100-100*v/scale;
+        path+=(connect?'L':'M')+a+' '+b;
+        connect=true;
+        dots+=`<i style="left:${a}%;top:${b}%"></i>`;
+      });
+      return `<div class="vh-trace vh-${l.color}${l.dash?' vh-dash':''}">
+        <svg aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${path}" vector-effect="non-scaling-stroke"/></svg>${dots}</div>`;
+    }).join('');
+    const right=unit==='GB/s';
+    const msg=index<2?tr('暂无可计算的指标','Metric unavailable'):tr('该范围没有匹配的硬件计数器','No matching counters in this scope');
+    return `<section class="vh-chart"><div class="vh-heading"><strong>${index+1}　${title}</strong>
+      <span data-vh-current>${esc(label(m.columns[m.index].v))}</span><small>${right?tr('左轴 GB/s · 右轴 %','Left GB/s · right %'):unit}</small>${legend}</div>
+      <div class="vh-row">${axis(limit,'left')}<div class="vh-track" data-vh-track>
+      ${traces}${has?'':`<span class="vh-blank">${msg}</span>`}
+      <div class="vh-rule"></div></div>${right?axis(100,'right'):''}</div></section>`;
+  }
+
+  function status(m) {
+    const c=m.columns[m.index],r=c.capture;
+    const info=r?(r.repeats>1?tr('中位数','Median')+' ×'+r.repeats:r.id):
+      !c.p?tr('未评测','No evaluation'):c.ambiguous?tr('多组采集，无法合并','Incompatible captures'):
+      tr('无匹配采集','No matching capture');
+    return [c.v.label,info,ui.pin!=null?tr('已锁定 · 点击解锁','Pinned · click to release'):
+      tr('悬停查看 · 点击锁定','Hover to inspect · click to pin')].filter(Boolean).join('  ·  ');
+  }
+  function render(ctx) {
+    context=ctx;
+    const key=JSON.stringify([ctx.oh.project?.project_id,ctx.set.key]);
+    if(scope!==key) {scope=key;ui=initial();}
+    const m=model=collect(ctx);
+    if(!m) return `<div class="vh-note">${tr('暂无可比较版本','No comparable versions')}</div>`;
+    m.lines=[];
+    m.index=m.columns.findIndex(c=>c.v.sid===ui.pin);
+    if(m.index<0) {
+      ui.pin=null;
+      m.index=m.columns.findLastIndex(c=>c.capture);
+      if(m.index<0) m.index=Math.max(0,m.columns.findLastIndex(c=>c.p));
+    }
+    const n=m.columns.length;
+    const select=(title,key,items)=>`<label>${title} <select data-vh="${key}" ${items.length<2?'disabled':''}>
+      ${items.length?items.map(([id,name])=>`<option value="${esc(id)}" ${id===ui[key]?'selected':''}>${esc(name)}</option>`).join(''):'<option>—</option>'}</select></label>`;
+    const choices=m.choices.map(({shape:s,columns,kernels})=>[s.key,
+      (s.name||s.short)+(m.choices.some(o=>o.shape!==s&&o.shape.name===s.name)?' · '+s.short:'')+
+      ' · '+columns.filter(c=>c.p).length+'/'+n+(kernels.length?' · PMU':'')]);
+    const filters=select('Shape','shape',choices)+select('Kernel','kernel',m.kernels.map(k=>[k.key,k.name]))+
+      select(tr('采集','Capture'),'mark',(m.kernel?.options||[]).map(o=>[o.key,o.name+' · '+o.rows.size+'/'+n]))+
+      select(tr('存储','Memory'),'engine',[['aic','AIC'],['aiv','AIV']]);
+    const ticks=m.columns.map(({v},i)=>`<button type="button" title="${esc(v.label)}" data-vh-index="${i}"
+        aria-pressed="${ui.pin===v.sid}" class="${i===m.index?'current':''}">${esc(label(v))}</button>`).join('');
+    const note=tr('前两图按所选范围计时。MBU（BWU）= 模型流量 ÷ 时延 ÷ 峰值带宽，MFU = 运算量 ÷ 时延 ÷ 峰值算力。后三图来自独立的 Kernel 采集。缺测处断线。',
+      'MBU (BWU) = modeled bytes / time / peak bandwidth. MFU = operations / time / peak compute. The last three charts use independent kernel profiles. Gaps mean missing data.');
+    return `<div class="vh-panel" style="--vh-x:${x(m.index,n)}%">
+      <div class="vh-tools">${filters}</div><div class="vh-note">${note}</div>
+      <div class="vh-status" data-vh-source>${esc(status(m))}</div>
+      <div class="vh-scroll"><div style="min-width:${n*55+112}px">
+        <div class="vh-ticks">${ticks}</div>
+        ${metrics(m).map((series,i)=>chart(series,i,m)).join('')}
+        <div class="vh-ticks">${ticks}</div>
+      </div></div></div>`;
+  }
+
+  function bind(el) {
+    el.addEventListener('change',e=>{
+      const key=e.target.dataset.vh;
+      if(!['shape','kernel','mark','engine'].includes(key)) return;
+      const panel=e.target.closest('.vh-panel');
+      const left=panel.querySelector('.vh-scroll').scrollLeft;
+      ui[key]=e.target.value;
+      panel.outerHTML=render(context);
+      const next=el.querySelector('.vh-panel');
+      next.querySelector('.vh-scroll').scrollLeft=left;
+      next.querySelector(`[data-vh="${key}"]`).focus({preventScroll:true});
+    });
+    el.addEventListener('keydown',e=>{
+      if(e.key!=='Escape' || ui.pin==null) return;
+      el.querySelector('.vh-ticks .current')?.click();
+    });
+    function inspect(e) {
+      const panel=e.target.closest('.vh-panel');
+      if(!panel||!model) return;
+      const button=e.target.closest('[data-vh-index]'),track=e.target.closest('[data-vh-track]');
+      if(!button&&!track) return;
+      const m=model,n=m.columns.length;
+      let i;
+      if(button) i=Number(button.dataset.vhIndex);
+      else {
+        const rect=track.getBoundingClientRect();
+        if(!rect.width) return;
+        i=Math.max(0,Math.min(n-1,Math.floor(n*(e.clientX-rect.left)/rect.width)));
+      }
+      if(e.type==='click') ui.pin=ui.pin===m.columns[i].v.sid?null:m.columns[i].v.sid;
+      else if(ui.pin!=null || i===m.index) return;
+      m.index=i;
+      panel.style.setProperty('--vh-x',x(i,n)+'%');
+      panel.querySelector('[data-vh-source]').textContent=status(m);
+      for(const b of panel.querySelectorAll('[data-vh-current]')) b.textContent=label(m.columns[i].v);
+      for(const b of panel.querySelectorAll('[data-vh-read]')) {
+        const l=m.lines[b.dataset.vhRead];
+        b.textContent=fmt(l.values[i],l.unit);
+      }
+      for(const b of panel.querySelectorAll('[data-vh-index]')) {
+        const current=Number(b.dataset.vhIndex)===i;
+        b.classList.toggle('current',current);
+        b.setAttribute('aria-pressed',String(current&&ui.pin!=null));
+      }
+    }
+    for(const type of ['pointermove','click','focusin']) el.addEventListener(type,inspect);
+  }
+  function locate(panel,p) {
+    if(!panel || !p || !model.columns.some(c=>c.v.sid===p.series.sid)) return;
+    ui.shape=p.shape.key;
+    ui.pin=p.series.sid;
+    const parent=panel.parentElement;
+    panel.outerHTML=render(context);
+    const tick=parent.querySelector('.vh-ticks .current');
+    tick?.scrollIntoView?.({block:'nearest',inline:'center'});
+  }
+  return {render,bind,locate};
+})();
+
+
 const rooflineView = (function(){
   const tr=viewerText, {pos,text,compare,avg}=rooflineData;
   const defaults=()=>({key:'',base:'',active:'',modes:[],batches:[],hide:[],view:'physical',
@@ -332,6 +582,7 @@ const rooflineView = (function(){
     setTimeout(()=>URL.revokeObjectURL(a.href),1000);
   }
   function body() {
+    if(ui.view==='history') return `${controls()}${versionHistory.render(ctx)}<div class="rf-results">${table()}</div>`;
     const p=ctx.selected;
     return `${controls()}<div class="rf-stage">${chart()}<aside class="rf-detail">${inspector(p)}</aside></div>
       <div class="rf-results">${table()}</div>`;
@@ -417,6 +668,7 @@ const rooflineView = (function(){
     return `<div class="rf-root">${body()}</div>${note}`;
   }
   function bind(el) {
+    versionHistory.bind(el);
     const root=()=>el.querySelector('.rf-root');
     const part=name=>root()?.querySelector('.rf-'+name);
     function nearest(event) {
@@ -474,13 +726,15 @@ const rooflineView = (function(){
       hideTip();
       ui.pin=p && ctx.keyOf(p);
       ctx.selected=p || configure(ctx.sets,ctx.oh).selected;
-      part('detail').innerHTML=inspector(ctx.selected);
+      if(ui.view==='history') versionHistory.locate(root().querySelector('.vh-panel'),p);
+      else if(part('detail')) part('detail').innerHTML=inspector(ctx.selected);
       highlight(p);
     }
     let drawnGraph=null,drawnWidth=0;
     function draw() {
       if(!ctx || !root()) return;
       const area=part('graph');
+      if(!area) return;
       drawnGraph=area;drawnWidth=area.clientWidth;
       const width=Math.max(780,Math.min(1450,Math.round(area.clientWidth||940)));
       ctx.width=width;
@@ -583,6 +837,7 @@ const rooflineView = (function(){
         ui.zoom=null;
         ui.pin=ctx.keyOf(p);
         refresh('variant');
+        if(ui.view==='history') versionHistory.locate(root().querySelector('.vh-panel'),p);
         part('variants')?.querySelector('.current')?.scrollIntoView({block:'nearest'});
         return;
       }
@@ -646,7 +901,7 @@ const rooflineView = (function(){
       else hideTip();
       hovered=p;
       highlight(p);
-      if(!side && !ui.pin && ctx.versions.length<=12) part('detail').innerHTML=inspector(p);
+      if(!side && !ui.pin && ctx.versions.length<=12 && part('detail')) part('detail').innerHTML=inspector(p);
     }
     function leave(event) {
       if(event.target.closest('.rf-work')) {
@@ -662,7 +917,7 @@ const rooflineView = (function(){
         if(ctx!==scope || !root()) return;
         hideTip();
         highlight(ui.pin && ctx.selected);
-        if(!ui.pin && ctx.versions.length<=12) part('detail').innerHTML=inspector(ctx.selected);
+        if(!ui.pin && ctx.versions.length<=12 && part('detail')) part('detail').innerHTML=inspector(ctx.selected);
       },85);
     }
     el.addEventListener('pointerover',preview);
